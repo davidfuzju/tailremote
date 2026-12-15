@@ -77,6 +77,8 @@ final class TailRTCSession: MediaTransportSession {
     @MainActor private var pendingConnectedCallback = false
     @MainActor private var connected = false
     @MainActor private var negotiatedHostIPs: [String] = []
+    /// Local media port relayed through the embedded tailnet node, if any.
+    nonisolated(unsafe) private var relayPort: UInt16?
     @MainActor private var livenessTask: Task<Void, Never>?
     @MainActor var systemAudioOutput: TailRTCSystemAudioOutput?
     @MainActor var systemAudioCaptureTask: Task<SCStream, Error>?
@@ -250,6 +252,9 @@ final class TailRTCSession: MediaTransportSession {
         }
         if let rtc {
             tailrtc_destroy(rtc)
+        }
+        if let relayPort {
+            EmbeddedTailnet.stopMediaRelay(localPort: relayPort)
         }
         vtEncoder?.invalidateAndRelease()
         if let ptr = callbackBoxPtr {
@@ -483,14 +488,30 @@ final class TailRTCSession: MediaTransportSession {
         }
 
         tailrtc_set_preferred_codec(rtc, wantHEVC ? "H265" : "H264")
-        tailrtc_set_tailscale_only(rtc, options.direct ? 0 : 1)
+        // Embedded tailnet: viewers arrive through the node's UDP relay on loopback.
+        let viaEmbeddedTailnet = !options.direct && EmbeddedTailnet.isEnabled
+        tailrtc_set_tailscale_only(rtc, (options.direct || viaEmbeddedTailnet) ? 0 : 1)
+        var offerSDP = options.sdp
+        var hostIPs = options.hostIPs
+        if viaEmbeddedTailnet {
+            let port = tailrtc_local_port(rtc)
+            do {
+                try EmbeddedTailnet.startMediaRelay(localPort: port)
+            } catch {
+                throw MediaError("Embedded tailnet media relay failed: \(error.localizedDescription)")
+            }
+            relayPort = port
+            offerSDP = EmbeddedTailnet.stripRemoteCandidates(offerSDP)
+            hostIPs = hostIPs.filter { !$0.contains(":") }
+            guard !hostIPs.isEmpty else { throw MediaError("Embedded tailnet has no IPv4 address.") }
+        }
         if let fixedBps {
             tailrtc_set_bitrate_limits(rtc, UInt32(fixedBps), UInt32(fixedBps))
         } else {
             tailrtc_set_bitrate_limits(rtc, 300_000, UInt32(capBps))
         }
 
-        let (rc, answerSDP) = Self.callOfferAPI(offerSDP: options.sdp, hostIPs: options.hostIPs) { offerPtr, ips, count, buf, cap in
+        let (rc, answerSDP) = Self.callOfferAPI(offerSDP: offerSDP, hostIPs: hostIPs) { offerPtr, ips, count, buf, cap in
             tailrtc_handle_offer(rtc, offerPtr, ips, count, buf, cap)
         }
         guard rc == 0 else {
@@ -545,7 +566,7 @@ final class TailRTCSession: MediaTransportSession {
         try await onNegotiated?(limits)
         guard !closed else { throw MediaError("Session closed.") }
 
-        negotiatedHostIPs = options.hostIPs
+        negotiatedHostIPs = hostIPs
         if stats.audio_enabled != 0 {
             enableAudioPipeline()
         }
@@ -567,7 +588,8 @@ final class TailRTCSession: MediaTransportSession {
             return nil
         }
 
-        let (rc, answerSDP) = Self.callOfferAPI(offerSDP: offerSDP, hostIPs: negotiatedHostIPs) { offerPtr, ips, count, buf, cap in
+        let offer = relayPort == nil ? offerSDP : EmbeddedTailnet.stripRemoteCandidates(offerSDP)
+        let (rc, answerSDP) = Self.callOfferAPI(offerSDP: offer, hostIPs: negotiatedHostIPs) { offerPtr, ips, count, buf, cap in
             tailrtc_renegotiate_offer(activeRTC, offerPtr, ips, count, buf, cap)
         }
         guard rc == 0 else {
@@ -749,6 +771,10 @@ final class TailRTCSession: MediaTransportSession {
         }
         if let activeRTC {
             tailrtc_destroy(activeRTC)
+        }
+        if let relayPort {
+            self.relayPort = nil
+            EmbeddedTailnet.stopMediaRelay(localPort: relayPort)
         }
         if let ptr = callbackBoxPtr {
             callbackBoxPtr = nil

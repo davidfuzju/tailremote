@@ -5,7 +5,7 @@ import Foundation
 /// Invoked when the executable receives a known subcommand (e.g. `tailremote status`).
 enum TailRemoteCLI {
     private static let subcommands = [
-        "start", "stop", "url", "status", "update", "display", "direct", "wake", "help", "--help", "-h"
+        "start", "stop", "url", "status", "update", "display", "direct", "tailnet", "wake", "help", "--help", "-h"
     ]
 
     static func shouldHandle(_ args: [String]) -> Bool {
@@ -55,6 +55,8 @@ enum TailRemoteCLI {
             code = runDisplay(args: rest)
         case "direct":
             code = runDirect(args: rest)
+        case "tailnet":
+            code = runTailnet(args: rest)
         case "wake":
             code = runWake(args: rest)
         default:
@@ -81,6 +83,9 @@ enum TailRemoteCLI {
           tailremote direct on [--port N]    Enable Direct Network (LAN / VPN) listener
           tailremote direct off              Disable Direct Network listener
           tailremote direct rotate-token     Generate a new Direct Network access token
+          tailremote tailnet embedded [--hostname H] [--control-url URL]
+                                             Join the tailnet as this app's own device (no system Tailscale needed)
+          tailremote tailnet system          Use the system Tailscale client (default)
           tailremote wake <peer|mac>         Send Wake-on-LAN packet to an offline peer or MAC
           tailremote --help                  Show this help message
 
@@ -209,6 +214,9 @@ enum TailRemoteCLI {
     }
 
     private static func discoverPeerLines() -> (lines: [String], error: String?) {
+        if EmbeddedTailnet.isEnabled {
+            return ([], "embedded tailnet; see the TailRemote menu")
+        }
         let sem = DispatchSemaphore(value: 0)
         var lines: [String] = []
         var discoveryError: String?
@@ -285,6 +293,34 @@ enum TailRemoteCLI {
         default:
             return fail("Unknown display subcommand: \(action)")
         }
+    }
+
+    private static func runTailnet(args: [String]) -> Int32 {
+        var cfg = SettingsStore.loadEmbeddedTailnet()
+        switch args.first {
+        case "embedded":
+            guard EmbeddedTailnet.isAvailable else {
+                return fail("This build of TailRemote has no embedded tailnet.")
+            }
+            cfg.enabled = true
+            if let i = args.firstIndex(of: "--hostname"), i + 1 < args.count { cfg.hostname = args[i + 1] }
+            if let i = args.firstIndex(of: "--control-url"), i + 1 < args.count { cfg.controlURL = args[i + 1] }
+        case "system":
+            cfg.enabled = false
+        case nil:
+            out("Tailnet:  \(cfg.enabled ? "embedded (\(cfg.effectiveHostname))" : "system Tailscale")")
+            return 0
+        default:
+            return fail("Usage: tailremote tailnet embedded [--hostname H] [--control-url URL] | system")
+        }
+        do {
+            try SettingsStore.saveEmbeddedTailnet(cfg)
+        } catch {
+            return fail(error.localizedDescription)
+        }
+        out("Tailnet:  \(cfg.enabled ? "embedded (\(cfg.effectiveHostname))" : "system Tailscale")")
+        out("Restart the host to apply: tailremote stop && tailremote start")
+        return 0
     }
 
     private static func runDirect(args: [String]) -> Int32 {

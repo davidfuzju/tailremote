@@ -160,8 +160,33 @@ struct TSAccess: Sendable {
         try resolveExecutable()
     }
 
-    private static func status(_ cli: String) throws -> State {
-        let state = try State(data: run(cli, ["status", "--json"]))
+    /// `tailscale status --json` from the system client, or the same document from the
+    /// embedded node when embedded mode is on.
+    static func statusData() throws -> Data {
+        if EmbeddedTailnet.isEnabled {
+            let data = try EmbeddedTailnet.statusJSON()
+            try checkEmbeddedLogin(data)
+            return data
+        }
+        return try run(executable(), ["status", "--json"])
+    }
+
+    /// The embedded node needs a one-time login before it is part of the tailnet.
+    static func checkEmbeddedLogin(_ data: Data) throws {
+        guard let dict = try? JSONObject.decode(data),
+              let backend = dict["BackendState"] as? String,
+              backend == "NeedsLogin" || backend == "NeedsMachineAuth" else { return }
+        if backend == "NeedsMachineAuth" {
+            throw AccessError("Approve this device in the Tailscale admin console.")
+        }
+        guard let authURL = dict["AuthURL"] as? String, !authURL.isEmpty else {
+            throw AccessError.reconnecting
+        }
+        throw AccessError("Log in to Tailscale to add this Mac: \(authURL)")
+    }
+
+    private static func status() throws -> State {
+        let state = try State(data: statusData())
         if state.BackendState == "Starting" {
             throw AccessError.reconnecting
         }
@@ -188,7 +213,7 @@ struct TSAccess: Sendable {
 
     static func link(from clientIP: String?) async throws -> Link {
         try await Task.detached(priority: .userInitiated) {
-            let state = try status(executable())
+            let state = try status()
             guard let own = state.Self, let ips = own.TailscaleIPs, !ips.isEmpty else {
                 throw AccessError("Tailscale address unavailable.")
             }
@@ -231,7 +256,7 @@ struct TSAccess: Sendable {
 
     static func peers() async throws -> [Node] {
         try await Task.detached(priority: .utility) {
-            let state = try status(executable())
+            let state = try status()
             return Array((state.Peer ?? [:]).values)
         }.value
     }
@@ -264,6 +289,11 @@ struct TSAccess: Sendable {
     }
 
     private static func configure() throws -> TSAccess {
+        if EmbeddedTailnet.isEnabled {
+            let validated = try validateStatus(data: statusData())
+            try EmbeddedTailnet.serveHTTPS(port: remotePort, target: localURL)
+            return TSAccess(url: validated.url, addresses: validated.addresses, peers: validated.peers)
+        }
         let cli = try executable()
         let validated = try validateStatus(data: run(cli, ["status", "--json"]))
         let authority = "\(validated.host):\(remotePort)"

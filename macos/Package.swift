@@ -79,6 +79,33 @@ let mbedtlsSSLLib = dtlsServerOnly
     ? "\(mbedtlsPrefix)/lib/libmbedtls_srv.a"
     : "\(mbedtlsPrefix)/lib/libmbedtls.a"
 
+// Embedded tailnet (tsnet), built by ../tsembed/build.sh. Optional: when the
+// archive is absent the host only supports a system Tailscale install.
+let tsembedArchive = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .appendingPathComponent("tsembed/.build/\(ProcessInfo.processInfo.environment["ARCH"] ?? "arm64")/libtsembed.a")
+    .standardizedFileURL
+    .path
+let embedTailnet = FileManager.default.fileExists(atPath: tsembedArchive)
+var hostDeps: [Target.Dependency] = ["CTailRTC", "VirtualDisplay"]
+var hostSwiftSettings: [SwiftSetting] = []
+if embedTailnet {
+    packageTargets.append(.target(
+        name: "CTSEmbed",
+        linkerSettings: [
+            .unsafeFlags([tsembedArchive]),
+            .linkedFramework("CoreFoundation"),
+            .linkedFramework("Security"),
+            .linkedFramework("IOKit"),
+            .linkedFramework("SystemConfiguration"),
+            .linkedLibrary("resolv")
+        ]
+    ))
+    hostDeps.append("CTSEmbed")
+    hostSwiftSettings.append(.define("TAILREMOTE_TSEMBED"))
+}
+
 packageTargets.append(contentsOf: [
     .target(
         name: "CTailRTC",
@@ -97,7 +124,7 @@ packageTargets.append(contentsOf: [
     ),
     .target(name: "RTCAudioDeviceSupport", dependencies: [webrtcDep]),
     .target(name: "VirtualDisplay", linkerSettings: [.linkedFramework("CoreGraphics"), .linkedFramework("Foundation")]),
-    .executableTarget(name: "TailRemote", dependencies: ["CTailRTC", "VirtualDisplay"]),
+    .executableTarget(name: "TailRemote", dependencies: hostDeps, swiftSettings: hostSwiftSettings),
     .testTarget(name: "HostHTTPServerTests", dependencies: ["TailRemote"]),
     .testTarget(name: "MediaTransportTests", dependencies: ["TailRemote", "RTCAudioDeviceSupport", webrtcDep])
 ])
