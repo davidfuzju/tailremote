@@ -50,7 +50,7 @@ in `TailRTCBackend.swift`:
 | --- | --- |
 | `TSAccess.swift` | `executable()` returns `EmbeddedTailnet.cliPath`; `run()` hands that path's commands to `EmbeddedTailnet.run` |
 | `TailscaleProxyPeer.swift` | in embedded mode the only trusted loopback proxy is this process (the in-process HTTPS proxy) |
-| `Updater.swift` | no updates in embedded mode (an official build has no embedded tailnet) |
+| `Updater.swift` | the manifest is the fork's own `latest.json` on GitHub Releases (td builds) |
 | `App.swift` | `tailremote tailnet …` is handled before the upstream CLI |
 | `Media/TailRTCBackend.swift` | start / stop the UDP relay, strip remote candidates, `tailscale_only` off |
 | `Package.swift` | link `libtsembed.a` and define `TAILREMOTE_TSEMBED` when it exists |
@@ -71,3 +71,22 @@ TAILREMOTE_SETTINGS_PATH=$(mktemp) swift test --package-path macos   # upstream 
 
 Run the tests with a throwaway settings file: on a Mac where embedded mode is on, the real
 settings make the updater and loopback-proxy tests take the embedded branches.
+
+## td releases
+
+The fork's updater reads
+`https://github.com/davidfuzju/tailremote/releases/latest/download/latest.json`, so updates
+come only from this fork's GitHub Releases, never from updates.tailremote.com.
+
+```bash
+tsembed/release.sh 2.3.2.1             # build macos/dist/v2.3.2.1-td: .tar.xz (updater), .dmg, latest.json
+PUBLISH=1 tsembed/release.sh 2.3.2.1   # also create GitHub release v2.3.2.1-td (HEAD must be pushed)
+```
+
+td version = `<upstream version>.<td revision>`, shown as `2.3.2.1-td`. The updater drops the
+`-td` suffix and compares the four numbers, so bump the last one for a fork-only change and
+restart at 1 after merging a new upstream release.
+
+The app is signed with whatever `macos/build.sh` picks (the installed app's identity, else
+Developer ID, else Apple Development, else ad-hoc) unless `SIGN_IDENTITY` is set. Once the
+installed app has a Team ID, the updater only accepts updates signed by the same team.

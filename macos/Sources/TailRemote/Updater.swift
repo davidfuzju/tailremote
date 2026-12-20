@@ -7,7 +7,7 @@ final class AppUpdater {
     static let shared = AppUpdater()
     static let didChangeNotification = Notification.Name("TailRemoteAppUpdaterDidChange")
 
-    static let manifestURL = URL(string: "https://updates.tailremote.com/latest.json")!
+    static let manifestURL = URL(string: "https://github.com/davidfuzju/tailremote/releases/latest/download/latest.json")! // fork: td builds
 
     enum State: Equatable {
         case idle
@@ -269,7 +269,6 @@ final class AppUpdater {
 
     @inline(never)
     private func release(from manifest: UpdateManifest, installed: InstalledAppBundle) -> UpdateRelease? {
-        guard !EmbeddedTailnet.isEnabled else { return nil } // fork: an official build has no embedded tailnet
         guard let asset = manifest.assetForCurrentMac(),
               let version = asset.version ?? manifest.version,
               SemVer.isNewer(version, than: installed.version) else {
