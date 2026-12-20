@@ -1,6 +1,8 @@
 import { api } from './api.js';
+import { copyTextToClipboard } from './clipboard-data.js';
 import { displayModeControls, getDisplayModeVersion, viewerMatchTarget, windowsDisplayModes } from './display-mode.js';
 import { t } from './i18n.js';
+import { canSwapCtrlCmd } from './input.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -19,6 +21,24 @@ function el(tag, text, css) {
   if (text) n.textContent = text;
   if (css) n.className = css;
   return n;
+}
+
+function rowIconSvg(d) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '14');
+  svg.setAttribute('height', '14');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.75');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', d);
+  svg.append(path);
+  return svg;
 }
 
 function segmentedField(parent, label, choices, selected, onChange) {
@@ -57,16 +77,16 @@ function selectField(parent, label, choices, selected, onChange) {
 export function installPanels({
   panel,
   toolbar,
-  stage,
   zoom,
   touchViewer,
-  phoneViewer = false,
   input,
   getHost,
   setHost,
   getDisplay,
   setDisplay,
   getPrefs,
+  getSwapCtrlCmd,
+  setSwapCtrlCmd,
   getCurrent,
   save,
   streamMode,
@@ -79,15 +99,18 @@ export function installPanels({
   load,
   refreshBadges,
   refreshHud,
+  subscribeRtcStats,
+  getLatestRtcStats,
   scheduleHide,
   clearHideTimer,
   onHostUpdate,
   onCodecChange,
   showToast,
+  restoreStageFocus,
 }) {
   const content = $('panelContent');
   let activeTrigger = null;
-  let statTimer = null;
+  let stopStats = null;
   let streamUpdates = Promise.resolve();
   let disposeModes = () => {};
   let syncDataSaverUi = null;
@@ -126,7 +149,7 @@ export function installPanels({
       const track = el('div', null, 'updateProgressTrack');
       const fill = el('div', null, 'updateProgressFill');
       const pct = Math.round(Math.min(1, Math.max(0, Number(update.progress) || 0)) * 100);
-      if (update.state === 'downloading') fill.style.width = `${pct}%`;
+      if (update.state === 'downloading') fill.style.transform = `scaleX(${pct / 100})`;
       else fill.classList.add('indeterminate');
       track.append(fill);
       wrap.append(track, el('div', t('update.' + update.state, { version: update.available, pct }), 'updateStatus'));
@@ -159,19 +182,22 @@ export function installPanels({
     panel.close();
   }
 
-  function openPanel(title, trigger) {
+  function openPanel(title, trigger, kind = '') {
     if (!getPrefs() || !getDisplay()) return false;
     if (panel.open && activeTrigger === trigger) {
       closePanel();
       return false;
     }
     if (activeTrigger) activeTrigger.setAttribute('aria-expanded', 'false');
-    clearInterval(statTimer);
+    stopStats?.();
+    stopStats = null;
     input.releaseAll();
     disposeModes();
     syncDataSaverUi = null;
     syncOpenDisplayPanel = null;
     content.replaceChildren();
+    if (kind) panel.dataset.kind = kind;
+    else delete panel.dataset.kind;
     panel.setAttribute('aria-label', title);
     activeTrigger = trigger || null;
     if (activeTrigger) activeTrigger.setAttribute('aria-expanded', 'true');
@@ -182,15 +208,19 @@ export function installPanels({
 
   panel.addEventListener('close', () => {
     if (panel.open) return;
+    delete panel.dataset.kind;
     disposeModes();
     syncDataSaverUi = null;
     syncOpenDisplayPanel = null;
-    clearInterval(statTimer);
+    stopStats?.();
+    stopStats = null;
+    const trigger = activeTrigger;
     if (activeTrigger) {
       activeTrigger.setAttribute('aria-expanded', 'false');
       activeTrigger = null;
     }
-    stage.focus({ preventScroll: true });
+    restoreStageFocus?.(panel);
+    if (trigger) restoreStageFocus?.(trigger);
     scheduleHide();
   });
   document.addEventListener('pointerdown', (e) => {
@@ -205,8 +235,8 @@ export function installPanels({
     }
   });
 
-  $('displayButton').onclick = async () => {
-    if (!openPanel(t('toolbar.display'), $('displayButton'))) return;
+  async function openDisplayPanel(trigger = $('displayButton')) {
+    if (!openPanel(t('toolbar.display'), trigger, 'display')) return;
     const listBox = el('div', null, 'displaySection');
     content.append(listBox);
 
@@ -218,7 +248,7 @@ export function installPanels({
     };
 
     const renderDisplayList = (hostData) => {
-      const nodes = [el('div', t('panel.displays'), 'sectionLabel first')];
+      const nodes = [];
       const activeDisplay = getDisplay();
       for (const d of hostData.displays || []) {
         const isCurrent = d.id === activeDisplay?.id;
@@ -226,16 +256,14 @@ export function installPanels({
         const main = el('button', null, 'displayRowMain');
         main.type = 'button';
         main.disabled = isCurrent;
-        main.setAttribute('aria-pressed', isCurrent ? 'true' : 'false');
-        const check = el('span', isCurrent ? '✓' : '', 'rowCheck');
-        check.setAttribute('aria-hidden', 'true');
+        if (isCurrent) main.setAttribute('aria-current', 'true');
         const info = el('span', null, 'rowInfo');
         const scaleText = Number((d.pixelWidth / d.width).toFixed(2)) + '×';
         info.append(
           el('span', d.name, 'rowTitle'),
           el('span', `${d.width} × ${d.height} · ${scaleText}`, 'rowMeta'),
         );
-        main.append(check, info);
+        main.append(info);
         main.onclick = () => {
           if (d.id === getDisplay()?.id) return;
           closePanel();
@@ -243,19 +271,12 @@ export function installPanels({
         };
 
         const actions = el('div', null, 'displayRowActions');
-        const link = el('a', '↗', 'rowIconBtn');
-        link.href = '/display/' + encodeURIComponent(d.id);
-        link.target = '_blank';
-        link.rel = 'noopener';
-        link.title = t('panel.openNewTab');
-        link.setAttribute('aria-label', t('panel.openNamedNewTab', { name: d.name }));
-        actions.append(link);
-
         if (d.isVirtual) {
-          const remove = el('button', '×', 'rowIconBtn danger');
+          const remove = el('button', null, 'rowIconBtn danger');
           remove.type = 'button';
           remove.title = t('panel.removeVirtual');
           remove.setAttribute('aria-label', t('panel.removeVirtual'));
+          remove.append(rowIconSvg('M4.5 4.5l7 7M11.5 4.5l-7 7'));
           remove.onclick = async () => {
             clearDisplayError();
             remove.disabled = true;
@@ -282,6 +303,15 @@ export function installPanels({
           };
           actions.append(remove);
         }
+
+        const link = el('a', null, 'rowIconBtn');
+        link.href = '/display/' + encodeURIComponent(d.id);
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.title = t('panel.openNewTab');
+        link.setAttribute('aria-label', t('panel.openNamedNewTab', { name: d.name }));
+        link.append(rowIconSvg('M5.5 4.5h6v6M11.5 4.5l-7 7'));
+        actions.append(link);
         row.append(main, actions);
         nodes.push(row);
       }
@@ -305,7 +335,7 @@ export function installPanels({
                 }, 1000)
               : null;
           try {
-            const created = await api('/api/displays', 'POST', viewerMatchTarget(hostData.platform));
+            const created = await api('/api/displays', 'POST', viewerMatchTarget(hostData.platform, { virtual: true }));
             if (!isSelectionCurrent(creationGeneration)) return;
             await selectDisplay(created, true, creationGeneration);
           } catch (error) {
@@ -327,7 +357,7 @@ export function installPanels({
     // Render cached displays immediately on open.
     renderDisplayList(hostSnapshot);
 
-    const showModes = !phoneViewer && hostSnapshot.displayModes !== false;
+    const showModes = hostSnapshot.displayModes !== false;
     let modeHost = null;
     const renderModeControls = (hostData) => {
       if (!modeHost || !showModes) return;
@@ -443,7 +473,8 @@ export function installPanels({
     if (displayChanged) {
       renderModeControls(latestHost);
     }
-  };
+  }
+  $('displayButton').onclick = () => openDisplayPanel($('displayButton'));
 
   function preference(key, value) {
     const prefs = getPrefs();
@@ -551,6 +582,14 @@ export function installPanels({
       (v) => preference('codec', v),
     );
     const codecSelect = codecRow.querySelector('select');
+    if (getDisplay()?.hdr === true) {
+      segmentedField(details, t('panel.hdr'), [['off', t('panel.off')], ['on', t('panel.on')]],
+        prefs.hdr ? 'on' : 'off', (v) => preference('hdr', v === 'on'));
+    }
+    if (canSwapCtrlCmd(getHost()?.platform, touchViewer)) {
+      segmentedField(details, t('panel.swapCtrlCmd'), [['off', t('panel.off')], ['on', t('panel.on')]],
+        getSwapCtrlCmd?.() ? 'on' : 'off', (v) => setSwapCtrlCmd?.(v === 'on'));
+    }
     const readings = el('dl', null, 'readings');
     function reading(label) {
       const value = el('dd', 'Waiting for media…');
@@ -570,18 +609,7 @@ export function installPanels({
       const detail = lastRttText ? ' (' + lastRttText + ')' : '';
       const host = getHost().name || 'this host';
       const prompt = t('panel.relayFixPrompt', { path, detail, host });
-      try {
-        await navigator.clipboard.writeText(prompt);
-      } catch {
-        const ta = document.createElement('textarea');
-        ta.value = prompt;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.append(ta);
-        ta.select();
-        document.execCommand('copy');
-        ta.remove();
-      }
+      await copyTextToClipboard(prompt);
       relayFixBtn.textContent = t('panel.relayFixCopied');
       clearTimeout(relayCopyTimer);
       relayCopyTimer = setTimeout(() => {
@@ -638,7 +666,7 @@ export function installPanels({
         content.append(wolSection);
       }
     }
-    let previousSession, previousSender, previousReceiver, sampling;
+    let previousSession, previousSender, previousReceiver, samplingSender;
     let lastNetworkPath = '';
     let lastRttText = '';
     let lastMbpsText = '';
@@ -666,24 +694,31 @@ export function installPanels({
       );
     }
     async function readSender(session) {
-      const record = await api('/api/sessions/' + encodeURIComponent(session.id) + '/stats');
-      if (!isVisible(session)) return;
-      sender.textContent =
-        mediaReadout(
-          record,
-          'encoderImplementation',
-          'powerEfficientEncoder',
-          'totalEncodeTime',
-          'framesEncoded',
-          previousSender,
-        ) || 'Waiting for encoder…';
-      lastNetworkPath = record.networkPath || '';
-      renderNetwork();
-      previousSender = record;
+      if (samplingSender || !session?.id || !isVisible(session)) return;
+      samplingSender = true;
+      try {
+        const record = await api('/api/sessions/' + encodeURIComponent(session.id) + '/stats');
+        if (!isVisible(session)) return;
+        sender.textContent =
+          mediaReadout(
+            record,
+            'encoderImplementation',
+            'powerEfficientEncoder',
+            'totalEncodeTime',
+            'framesEncoded',
+            previousSender,
+          ) || 'Waiting for encoder…';
+        lastNetworkPath = record.networkPath || '';
+        renderNetwork();
+        previousSender = record;
+      } catch (error) {
+        if (isVisible(session)) sender.textContent = error?.message || String(error);
+      } finally {
+        samplingSender = false;
+      }
     }
-    async function readReceiver(session) {
-      const report = await session.pc.getStats();
-      if (session !== getCurrent() || !panel.open || !details.isConnected) return;
+    function applyReceiverReport(session, report) {
+      if (session !== getCurrent() || !panel.open || !details.isConnected || !report) return;
       const inbound = [...report.values()].find(
         (r) => r.type === 'inbound-rtp' && r.kind === 'video',
       );
@@ -714,33 +749,43 @@ export function installPanels({
       renderNetwork();
       previousReceiver = inbound;
     }
-    async function sample() {
-      const session = getCurrent();
-      if (sampling || !session?.id || !isVisible(session)) return;
-      if (session !== previousSession) {
-        previousSession = session;
-        previousReceiver = previousSender = null;
-        lastNetworkPath = lastRttText = lastMbpsText = '';
-      }
-      sampling = true;
-      const results = await Promise.allSettled([readSender(session), readReceiver(session)]);
-      if (isVisible(session)) {
-        for (const [i, result] of results.entries()) {
-          if (result.status === 'rejected')
-            [sender, receiver][i].textContent = result.reason?.message || String(result.reason);
-        }
-      }
-      sampling = false;
-    }
+    const resetSessionStats = (session) => {
+      if (session === previousSession) return;
+      previousSession = session;
+      previousReceiver = previousSender = null;
+      lastNetworkPath = lastRttText = lastMbpsText = '';
+    };
+    const onStatsTick = (session, report, error) => {
+      if (!session?.id || !isVisible(session)) return;
+      resetSessionStats(session);
+      if (error) receiver.textContent = error?.message || String(error);
+      else if (report) applyReceiverReport(session, report);
+      void readSender(session);
+    };
     details.ontoggle = () => {
-      clearInterval(statTimer);
+      stopStats?.();
+      stopStats = null;
       if (!details.open) return;
-      sample();
-      statTimer = setInterval(sample, 1000);
+      const session = getCurrent();
+      if (session?.id && isVisible(session)) {
+        resetSessionStats(session);
+        const cached = getLatestRtcStats?.(session);
+        if (cached) applyReceiverReport(session, cached);
+        void readSender(session);
+      }
+      if (subscribeRtcStats) {
+        stopStats = subscribeRtcStats(onStatsTick);
+      }
     };
     const current = getCurrent();
-    if (current) readReceiver(current).catch((error) => (receiver.textContent = error.message));
+    if (current) {
+      const cached = getLatestRtcStats?.(current);
+      if (cached) applyReceiverReport(current, cached);
+      else current.pc.getStats().then((report) => applyReceiverReport(current, report)).catch((error) => {
+        if (current === getCurrent() && panel.open && details.isConnected) receiver.textContent = error.message;
+      });
+    }
   };
 
-  return { closePanel, refreshUpdate, setDataSaver };
+  return { closePanel, openDisplayPanel, refreshUpdate, setDataSaver };
 }

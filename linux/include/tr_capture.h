@@ -37,38 +37,24 @@ typedef struct {
     bool y_invert;
 } tr_frame_t;
 
-typedef struct {
-    bool visible;
-    int32_t x;
-    int32_t y;
-    int32_t hot_x;
-    int32_t hot_y;
-    int32_t width;
-    int32_t height;
-    const uint8_t *rgba;    /* optional RGBA8888 bitmap when shape changes */
-    size_t rgba_size;
-    uint64_t shape_seq;
-} tr_cursor_t;
-
 typedef void (*tr_frame_cb)(const tr_frame_t *frame, void *userdata);
-typedef void (*tr_cursor_cb)(const tr_cursor_t *cursor, void *userdata);
 
 typedef struct tr_capture tr_capture_t;
 
 /* Enumerate Hyprland / Wayland outputs. Returns count written (<= max_out), or < 0 on error. */
 int tr_capture_list_displays(tr_display_t *out, int max_out);
 
-/* Create or resize a headless Hyprland output (e.g. "TAILREMOTE"). Returns 0 on success. */
+/* Create or resize a headless Hyprland output (e.g. "TAILREMOTE"). Returns 0 on success.
+ * If out_created is non-NULL, sets *out_created to true when this call created the output. */
 int tr_capture_ensure_headless(int width, int height, int fps, float scale,
-                               char *out_name, size_t out_cap);
+                               char *out_name, size_t out_cap, bool *out_created);
 
 /* Remove a previously created headless Hyprland output. Returns 0 on success. */
 int tr_capture_remove_headless(const char *name);
 
 /* Create a Wayland capture session targeting display_id (NULL/"" = primary or first output). */
 tr_capture_t *tr_capture_create(const char *display_id, int target_fps,
-                                tr_frame_cb on_frame, tr_cursor_cb on_cursor,
-                                void *userdata);
+                                tr_frame_cb on_frame, void *userdata);
 
 int tr_capture_start(tr_capture_t *cap);
 void tr_capture_stop(tr_capture_t *cap);

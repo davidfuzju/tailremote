@@ -81,20 +81,43 @@ enum EmbeddedTailnet {
     }
 
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var hostProcess = false
     nonisolated(unsafe) private static var started = false
+    nonisolated(unsafe) private static var servedPorts: Set<Int> = []
 
-    /// Only the host process runs the node; CLI invocations must not start a second one
-    /// on the same state directory.
-    static func markHostProcess() {
-        lock.withLock { hostProcess = true }
+    /// Stands in for the `tailscale` CLI path inside TSAccess, which hands every command for
+    /// it to `run(_:)` instead of spawning a process.
+    static let cliPath = "<embedded-tailnet>"
+
+    /// Answers the few `tailscale` CLI commands TSAccess issues, from the embedded node.
+    static func run(_ arguments: [String]) throws -> Data {
+        switch arguments {
+        case ["status", "--json"]:
+            return try statusJSON()
+        case ["serve", "status", "--json"]:
+            return try serveStatusJSON()
+        case let args where args.count == 4 && args[0] == "serve" && args[1] == "--bg" && args[2].hasPrefix("--https="):
+            guard let port = Int(args[2].dropFirst("--https=".count)), let target = URL(string: args[3]) else {
+                throw TSAccess.AccessError("Unsupported serve arguments for the embedded tailnet.")
+            }
+            try serveHTTPS(port: port, target: target)
+            return Data()
+        default:
+            throw TSAccess.AccessError("Unsupported command for the embedded tailnet: \(arguments.joined(separator: " "))")
+        }
+    }
+
+    /// Only the host process runs the node; CLI invocations and the input daemon must not start
+    /// a second one on the same state directory.
+    private static var isHostProcess: Bool {
+        let args = CommandLine.arguments
+        return !TailRemoteCLI.shouldHandle(args) && !args.contains("--daemon")
     }
 
     static func ensureStarted() throws {
         #if TAILREMOTE_TSEMBED
         try lock.withLock {
             if started { return }
-            guard hostProcess else {
+            guard isHostProcess else {
                 throw TSAccess.AccessError("The embedded tailnet runs inside the TailRemote host. Use `tailremote status`.")
             }
             let authKey = ProcessInfo.processInfo.environment["TAILREMOTE_TS_AUTHKEY"] ?? ""
@@ -116,6 +139,11 @@ enum EmbeddedTailnet {
         #endif
     }
 
+    /// The node's status in the shape of `tailscale status --json`.
+    ///
+    /// `TUN` is dropped: upstream refuses userspace nodes because TailRTC would then see viewers
+    /// on loopback. In embedded mode that loopback hop is our own media relay (see
+    /// TailRTCBackend), so the refusal does not apply.
     static func statusJSON() throws -> Data {
         try ensureStarted()
         #if TAILREMOTE_TSEMBED
@@ -123,10 +151,43 @@ enum EmbeddedTailnet {
             throw TSAccess.AccessError(lastError(), isTransient: true)
         }
         defer { tsembed_free(ptr) }
-        return Data(String(cString: ptr).utf8)
+        let data = Data(String(cString: ptr).utf8)
+        guard var dict = try? JSONObject.decode(data) else { return data }
+        try checkLogin(dict)
+        dict.removeValue(forKey: "TUN")
+        return try JSONSerialization.data(withJSONObject: dict)
         #else
         throw TSAccess.AccessError("This build of TailRemote has no embedded tailnet.")
         #endif
+    }
+
+    /// The embedded node needs a one-time login before it is part of the tailnet.
+    private static func checkLogin(_ dict: [String: Any]) throws {
+        guard let backend = dict["BackendState"] as? String,
+              backend == "NeedsLogin" || backend == "NeedsMachineAuth" else { return }
+        if backend == "NeedsMachineAuth" {
+            throw TSAccess.AccessError("Approve this device in the Tailscale admin console.")
+        }
+        guard let authURL = dict["AuthURL"] as? String, !authURL.isEmpty else {
+            throw TSAccess.AccessError.reconnecting
+        }
+        throw TSAccess.AccessError("Log in to Tailscale to add this Mac: \(authURL)")
+    }
+
+    /// The routes served so far, in the shape of `tailscale serve status --json`.
+    private static func serveStatusJSON() throws -> Data {
+        let ports = lock.withLock { servedPorts }
+        guard !ports.isEmpty else { return Data("{}".utf8) }
+        let status = try JSONObject.decode(statusJSON())
+        let host = ((status["Self"] as? [String: Any])?["DNSName"] as? String ?? "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        var tcp: [String: Any] = [:]
+        var web: [String: Any] = [:]
+        for port in ports {
+            tcp[String(port)] = ["HTTPS": true]
+            web["\(host):\(port)"] = ["Handlers": ["/": ["Proxy": TSAccess.localURL.absoluteString]]]
+        }
+        return try JSONSerialization.data(withJSONObject: ["TCP": tcp, "Web": web])
     }
 
     static func serveHTTPS(port: Int, target: URL) throws {
@@ -134,7 +195,40 @@ enum EmbeddedTailnet {
         #if TAILREMOTE_TSEMBED
         let rc = target.absoluteString.withCString { tsembed_serve_https(Int32(port), UnsafeMutablePointer(mutating: $0)) }
         guard rc == 0 else { throw TSAccess.AccessError(lastError(), isTransient: true) }
+        lock.withLock { _ = servedPorts.insert(port) }
         #endif
+    }
+
+    /// `tailremote tailnet embedded [--hostname H] [--control-url URL] | system`: chooses
+    /// whether the host uses the system Tailscale client or its own embedded node.
+    static func runCLIIfRequested(_ args: [String]) {
+        guard args.count >= 2, args[1] == "tailnet" else { return }
+        var cfg = SettingsStore.loadEmbeddedTailnet()
+        let rest = Array(args.dropFirst(2))
+        func describe() -> String { cfg.enabled ? "embedded (\(cfg.effectiveHostname))" : "system Tailscale" }
+        switch rest.first {
+        case "embedded":
+            guard isAvailable else { fail("This build of TailRemote has no embedded tailnet.") }
+            cfg.enabled = true
+            if let i = rest.firstIndex(of: "--hostname"), i + 1 < rest.count { cfg.hostname = rest[i + 1] }
+            if let i = rest.firstIndex(of: "--control-url"), i + 1 < rest.count { cfg.controlURL = rest[i + 1] }
+        case "system":
+            cfg.enabled = false
+        case nil:
+            print("Tailnet:  \(describe())")
+            exit(0)
+        default:
+            fail("Usage: tailremote tailnet embedded [--hostname H] [--control-url URL] | system")
+        }
+        do { try SettingsStore.saveEmbeddedTailnet(cfg) } catch { fail(error.localizedDescription) }
+        print("Tailnet:  \(describe())")
+        print("Restart the host to apply: tailremote stop && tailremote start")
+        exit(0)
+    }
+
+    private static func fail(_ message: String) -> Never {
+        fputs("Error: \(message)\n", stderr)
+        exit(1)
     }
 
     static func startMediaRelay(localPort: UInt16) throws {
@@ -150,16 +244,6 @@ enum EmbeddedTailnet {
         #if TAILREMOTE_TSEMBED
         guard started else { return }
         _ = tsembed_udp_relay_stop(Int32(localPort))
-        #endif
-    }
-
-    static func shutdown() {
-        #if TAILREMOTE_TSEMBED
-        lock.withLock {
-            guard started else { return }
-            _ = tsembed_close()
-            started = false
-        }
         #endif
     }
 

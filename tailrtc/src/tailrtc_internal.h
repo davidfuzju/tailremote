@@ -94,6 +94,7 @@ typedef struct tailrtc_sdp_offer_s {
     uint8_t rtx_pt;  /* 0 if RTX not offered for selected video_pt */
     char h264_profile_level_id[16];
     int h264_packetization_mode;
+    int h265_profile_id;
     char video_fmtp[128]; /* raw fmtp for H.265 (or H.264) */
 
     int rtcp_mux;
@@ -148,6 +149,7 @@ typedef struct tailrtc_sdp_answer_params_s {
 
 int tailrtc_sdp_parse_offer(const char *sdp, tailrtc_sdp_offer_t *out);
 int tailrtc_sdp_parse_offer_ex(const char *sdp, const char *preferred_codec, tailrtc_sdp_offer_t *out);
+int tailrtc_sdp_audio_send_enabled(const tailrtc_sdp_offer_t *offer);
 int tailrtc_sdp_generate_answer(const tailrtc_sdp_answer_params_t *params,
                                 char *out_buf,
                                 size_t out_cap);
@@ -277,6 +279,10 @@ void tailrtc_rtp_sender_init(tailrtc_rtp_sender_t *sender,
 
 void tailrtc_rtp_sender_set_playout_delay(tailrtc_rtp_sender_t *sender,
                                           uint8_t ext_id);
+
+void tailrtc_rtp_sender_set_playout_delay_bounds(tailrtc_rtp_sender_t *sender,
+                                                 unsigned min_10ms,
+                                                 unsigned max_10ms);
 
 void tailrtc_rtp_sender_update_playout_delay(tailrtc_rtp_sender_t *sender,
                                              double rtt_ms);
@@ -418,12 +424,19 @@ int tailrtc_sctp_is_established(const tailrtc_sctp_t *sctp);
 int tailrtc_sctp_is_dc_open(const tailrtc_sctp_t *sctp);
 
 /* ---- Session internal state & cross-module declarations ---- */
-#define TAILRTC_STUN_TX_RING 32u
+#define TAILRTC_STUN_TX_RING 128u
+#define TAILRTC_MAX_PENDING_PEERS 8u
 #define TAILRTC_HISTORY_SLOTS 2048u
 #define TAILRTC_HISTORY_MASK  (TAILRTC_HISTORY_SLOTS - 1u)
 #define TAILRTC_AUDIO_RING_SLOTS 64u
 #define TAILRTC_AUDIO_RING_MASK  (TAILRTC_AUDIO_RING_SLOTS - 1u)
 #define TAILRTC_AUDIO_SLOT_MAX   512u
+
+typedef struct tailrtc_pending_peer_s {
+    struct sockaddr_storage addr;
+    socklen_t len;
+    int verified;
+} tailrtc_pending_peer_t;
 
 typedef struct tailrtc_audio_slot_s {
     _Alignas(4) uint8_t data[TAILRTC_AUDIO_SLOT_MAX];
@@ -458,6 +471,7 @@ struct tailrtc_s {
     char local_ufrag[16];
     char local_pwd[32];
     char preferred_codec[16];
+    int prefer_h265_main10;
     uint64_t ice_tie_breaker;
     uint32_t video_ssrc;
     uint32_t rtx_ssrc;
@@ -479,9 +493,9 @@ struct tailrtc_s {
     socklen_t remote_addr_len;
     int has_remote_addr;
     int remote_nominated;
-    struct sockaddr_storage pending_remote_addr;
-    socklen_t pending_remote_addr_len;
-    int has_pending_remote_addr;
+    tailrtc_pending_peer_t pending_peers[TAILRTC_MAX_PENDING_PEERS];
+    size_t pending_peer_count;
+    int dtls_rx_seen;
     uint64_t last_consent_ms;
 
     tailrtc_dtls_t *dtls;
@@ -519,6 +533,9 @@ struct tailrtc_s {
     int tx_mid_frame;
     uint32_t tx_mid_frame_ts;
     uint64_t socket_stall_since_ms;
+    uint64_t last_impairment_us;
+    uint64_t last_slab_flush_ms;
+    int playout_elevated;
     tailrtc_bwe_t bwe;
     tailrtc_rtp_hist_entry_t rtp_history[TAILRTC_HISTORY_SLOTS];
 
@@ -562,12 +579,12 @@ struct tailrtc_s {
     uint32_t available_outgoing_bitrate_bps;
     uint32_t target_bitrate_bps;
     tailrtc_video_codec_t negotiated_codec;
-    uint8_t negotiated_h264_pt;
     uint8_t negotiated_video_pt;
     uint8_t negotiated_rtx_pt;
     uint8_t negotiated_twcc_ext_id;
     char negotiated_profile_level_id[16];
     char negotiated_fmtp[128];
+    int negotiated_h265_profile_id;
 };
 
 /* Crypto helpers (tailrtc_crypto.c) */
@@ -600,6 +617,7 @@ int tailrtc_transport_start_io(tailrtc_t *rtc);
 
 /* Media TX/RX, pacer, NACK/RTX, RTCP (tailrtc_media.c) */
 int tailrtc_maybe_send_rtcp_sr(tailrtc_t *rtc);
+void tailrtc_update_playout_delay(tailrtc_t *rtc, double rtt_ms);
 void tailrtc_handle_rtcp_packet(tailrtc_t *rtc, uint8_t *rx_buf, size_t len);
 void tailrtc_drain_audio_ring(tailrtc_t *rtc);
 int tailrtc_drain_tx_slab(tailrtc_t *rtc);

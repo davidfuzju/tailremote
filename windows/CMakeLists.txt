@@ -63,23 +63,23 @@ add_library(media STATIC
   host/media/DesktopColor.cpp
   host/media/DesktopGdi.cpp
   host/media/Encoder.cpp
+  host/media/EncoderFrame.cpp
   host/media/EncoderSelection.cpp
 )
 target_sources(media INTERFACE $<TARGET_OBJECTS:noeh_stubs>)
-target_include_directories(media PUBLIC host)
+target_include_directories(media PUBLIC host host/json)
 target_compile_definitions(media PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
 if(MSVC)
   target_link_options(media PUBLIC $<$<NOT:$<CONFIG:Debug>>:/NODEFAULTLIB:libucrt.lib>)
 endif()
-target_link_libraries(media PUBLIC $<$<NOT:$<CONFIG:Debug>>:ucrt.lib> advapi32 d3d11 d3dcompiler dxgi shcore windowsapp mfplat mfuuid ole32 oleaut32)
-add_executable(tailremote-probe EXCLUDE_FROM_ALL host/probe.cpp)
-target_link_libraries(tailremote-probe PRIVATE media)
+target_link_libraries(media PUBLIC $<$<NOT:$<CONFIG:Debug>>:ucrt.lib> advapi32 d3d11 d3dcompiler dxgi shcore windowsapp mfplat mfuuid ole32 oleaut32 winmm)
 
 set(TAILRTC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(TAILRTC_DTLS_SERVER_ONLY ON CACHE BOOL "" FORCE)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc" "${CMAKE_CURRENT_BINARY_DIR}/tailrtc")
 
 add_library(rtc STATIC
+  host/json/Json.cpp
   host/rtc/Input.cpp
   host/rtc/RtcMedia.cpp
   host/rtc/Session.cpp
@@ -91,12 +91,12 @@ set_target_properties(rtc PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_definitions(rtc PUBLIC _WIN32_WINNT=0x0A00)
 target_compile_options(rtc PUBLIC /utf-8)
 target_link_libraries(rtc PUBLIC media tailrtc ws2_32 iphlpapi
-  ole32 oleaut32 crypt32 bcrypt advapi32 shell32 user32 gdi32 shlwapi uuid mf mfplat mfuuid d3dcompiler dwmapi winmm)
+  ole32 oleaut32 crypt32 bcrypt advapi32 shell32 user32 gdi32 shlwapi uuid mf mfplat mfuuid d3dcompiler dwmapi winmm wtsapi32)
 
 if(MSVC)
   # Keep /Ob1 on hot per-frame / per-packet TUs; compile cold control-plane TUs with /Ob0 for size.
   set(_tv_hot_tus
-    Desktop.cpp DesktopCapture.cpp DesktopColor.cpp DesktopGdi.cpp Encoder.cpp TailOpus.c
+    DesktopCapture.cpp DesktopColor.cpp Encoder.cpp EncoderFrame.cpp TailOpus.c
     tailrtc_crypto.c tailrtc_send.c
     srtp_wrap.c rtp_rtcp.c bwe.c tailrtc_media.c tailrtc_transport.c sctp_data.c
   )
@@ -141,6 +141,7 @@ add_library(host STATIC
   host/cli/CliService.cpp
   host/transfer/Transfer.cpp
   host/transfer/TransferClipboard.cpp
+  host/transfer/TransferClipboardBridge.cpp
   host/DirectNetwork.cpp
   host/Firewall.cpp
   host/WakeOnLAN.cpp
@@ -150,7 +151,7 @@ add_library(host STATIC
   host/VirtualDisplay.cpp
   host/VirtualDisplayPackage.cpp
 )
-target_link_libraries(host PUBLIC rtc winhttp wtsapi32 wintrust version setupapi newdev windowscodecs powrprof)
+target_link_libraries(host PUBLIC rtc winhttp wtsapi32 wintrust version setupapi cfgmgr32 newdev windowscodecs powrprof)
 
 add_executable(TailRemote WIN32
   host/Main.cpp
@@ -170,7 +171,9 @@ add_executable(TailRemote WIN32
   installer/Installer.cpp
   installer/InstallerCore.cpp
   installer/InstallerPayload.cpp
+  installer/InstallerWorker.cpp
   installer/LzmaBcj.c
+  installer/TarUnpack.c
 )
 tv_add_version_rc(TailRemote "TailRemote" "TailRemote" "TailRemote.exe")
 target_include_directories(TailRemote PRIVATE host panel installer ../shared)
@@ -189,7 +192,7 @@ add_custom_target(sync_web ALL
   COMMAND ${CMAKE_COMMAND} -E copy_directory
     "${CMAKE_CURRENT_SOURCE_DIR}/../web" "$<TARGET_FILE_DIR:TailRemote>/Web")
 
-add_executable(TailRemote.Setup WIN32 Packaging/Icon.rc installer/SetupBootstrap.c installer/LzmaBcj.c installer/app.manifest)
+add_executable(TailRemote.Setup WIN32 Packaging/Icon.rc installer/SetupBootstrap.c installer/LzmaBcj.c installer/TarUnpack.c installer/app.manifest)
 tv_add_version_rc(TailRemote.Setup "TailRemote Setup" "TailRemote.Setup" "TailRemote-Setup.exe")
 target_compile_options(TailRemote.Setup PRIVATE /O1 /GS- /utf-8)
 target_compile_definitions(TailRemote.Setup PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
@@ -206,9 +209,14 @@ option(TAILREMOTE_BUILD_TESTS "Build Windows unit tests" OFF)
 if(TAILREMOTE_BUILD_TESTS)
   enable_testing()
 
-  add_executable(test_json tests/test_json.cpp)
-  target_include_directories(test_json PRIVATE host)
+  add_executable(test_json tests/test_json.cpp host/json/Json.cpp)
+  target_include_directories(test_json PRIVATE host host/json)
   add_test(NAME test_json COMMAND test_json)
+
+  add_executable(test_i18n tests/test_i18n.cpp host/I18n.cpp)
+  target_include_directories(test_i18n PRIVATE host)
+  target_compile_definitions(test_i18n PRIVATE NOMINMAX)
+  add_test(NAME test_i18n COMMAND test_i18n)
 
   add_executable(test_capture_fit tests/test_capture_fit.cpp)
   target_include_directories(test_capture_fit PRIVATE host)
@@ -221,6 +229,10 @@ if(TAILREMOTE_BUILD_TESTS)
   add_executable(test_software_pipeline tests/test_software_pipeline.cpp)
   target_link_libraries(test_software_pipeline PRIVATE media gdi32 user32)
   add_test(NAME test_software_pipeline COMMAND test_software_pipeline)
+
+  add_executable(test_encoder_async tests/test_encoder_async.cpp)
+  target_link_libraries(test_encoder_async PRIVATE media)
+  add_test(NAME test_encoder_async COMMAND test_encoder_async)
 
   add_executable(test_transfer_path tests/test_transfer_path.cpp)
   target_include_directories(test_transfer_path PRIVATE host)
@@ -246,8 +258,8 @@ if(TAILREMOTE_BUILD_TESTS)
   target_link_libraries(test_direct_network PRIVATE host)
   add_test(NAME test_direct_network COMMAND test_direct_network)
 
-  add_executable(test_input tests/test_input.cpp host/rtc/Input.cpp $<TARGET_OBJECTS:noeh_stubs>)
-  target_include_directories(test_input PRIVATE host)
+  add_executable(test_input tests/test_input.cpp host/rtc/Input.cpp host/json/Json.cpp $<TARGET_OBJECTS:noeh_stubs>)
+  target_include_directories(test_input PRIVATE host host/json)
   target_compile_definitions(test_input PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _WIN32_WINNT=0x0A00)
   if(MSVC)
     target_link_options(test_input PRIVATE $<$<NOT:$<CONFIG:Debug>>:/NODEFAULTLIB:libucrt.lib>)
@@ -259,8 +271,32 @@ if(TAILREMOTE_BUILD_TESTS)
   target_include_directories(test_virtual_display_mode PRIVATE host)
   add_test(NAME test_virtual_display_mode COMMAND test_virtual_display_mode)
 
+  add_executable(test_tailnet_serve tests/test_tailnet_serve.cpp host/json/Json.cpp)
+  target_include_directories(test_tailnet_serve PRIVATE host host/json)
+  add_test(NAME test_tailnet_serve COMMAND test_tailnet_serve)
+
+  add_executable(test_browser_select tests/test_browser_select.cpp)
+  target_include_directories(test_browser_select PRIVATE panel)
+  add_test(NAME test_browser_select COMMAND test_browser_select)
+
+  add_executable(test_setup_error tests/test_setup_error.cpp)
+  target_include_directories(test_setup_error PRIVATE host)
+  add_test(NAME test_setup_error COMMAND test_setup_error)
+
+  add_executable(test_session_bitrate tests/test_session_bitrate.cpp)
+  target_link_libraries(test_session_bitrate PRIVATE host)
+  add_test(NAME test_session_bitrate COMMAND test_session_bitrate)
+
+  add_executable(test_transfer_download tests/test_transfer_download.cpp)
+  target_link_libraries(test_transfer_download PRIVATE host)
+  add_test(NAME test_transfer_download COMMAND test_transfer_download)
+
+  add_executable(test_privileged_boundaries tests/test_privileged_boundaries.cpp)
+  target_link_libraries(test_privileged_boundaries PRIVATE host)
+  add_test(NAME test_privileged_boundaries COMMAND test_privileged_boundaries)
+
   if(MSVC)
-    foreach(_tv_test test_json test_capture_fit test_software_fallback test_software_pipeline test_transfer_path test_miniqr test_tailopus test_lzma_bcj test_wake_on_lan test_direct_network test_input test_virtual_display_mode)
+    foreach(_tv_test test_json test_i18n test_capture_fit test_software_fallback test_software_pipeline test_encoder_async test_transfer_path test_miniqr test_tailopus test_lzma_bcj test_wake_on_lan test_direct_network test_input test_virtual_display_mode test_tailnet_serve test_browser_select test_setup_error test_session_bitrate test_transfer_download test_privileged_boundaries)
       target_compile_options(${_tv_test} PRIVATE /utf-8)
     endforeach()
   endif()

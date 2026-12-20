@@ -11,12 +11,14 @@ bool Desktop::ensureCompositedSurface(UINT width, UINT height) {
     if (composited_) {
         D3D11_TEXTURE2D_DESC cached{};
         composited_->GetDesc(&cached);
-        if (cached.Width == width && cached.Height == height && compositedSurface_ && compositedRtv_) {
+        if (cached.Width == width && cached.Height == height &&
+            compositedSurface_ && compositedRtv_ && compositedSrv_) {
             return true;
         }
         composited_.Reset();
         compositedSurface_.Reset();
         compositedRtv_.Reset();
+        compositedSrv_.Reset();
     }
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = width;
@@ -30,10 +32,12 @@ bool Desktop::ensureCompositedSurface(UINT width, UINT height) {
     desc.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
     if (FAILED(device_->CreateTexture2D(&desc, nullptr, &composited_)) ||
         FAILED(composited_.As(&compositedSurface_)) ||
-        FAILED(device_->CreateRenderTargetView(composited_.Get(), nullptr, &compositedRtv_))) {
+        FAILED(device_->CreateRenderTargetView(composited_.Get(), nullptr, &compositedRtv_)) ||
+        FAILED(device_->CreateShaderResourceView(composited_.Get(), nullptr, &compositedSrv_))) {
         composited_.Reset();
         compositedSurface_.Reset();
         compositedRtv_.Reset();
+        compositedSrv_.Reset();
         return false;
     }
     return true;
@@ -78,6 +82,7 @@ bool Desktop::tryEnableSecureGdiFallback(bool allowed, const DesktopSyncState& s
     const UINT h = static_cast<UINT>(bounds_.bottom - bounds_.top);
     if (allowed && ensureCompositedSurface(w, h)) {
         resetCachedCaptureState();
+        hdrOutput_ = false;
         gdiSecureFallback_ = true;
         nextGdiCaptureAt_ = 0;
         return true;
@@ -204,7 +209,16 @@ bool Desktop::ensureSoftwareGdiSurface(UINT width, UINT height) {
     return true;
 }
 
-bool Desktop::initSoftwareGdiFallback(std::string* err) {
+void Desktop::setSoftwareBridgeRecoveryPolicy(uint64_t probeDelayMs, uint32_t suppressedPid) {
+    softwareBridgeProbeDelayMs_ = std::max<uint64_t>(kSoftwareBridgeProbeMs, probeDelayMs);
+    suppressedBridgePid_ = suppressedPid;
+    if (softwareGdiFallback_ && softwareGdiRecoverable_) {
+        nextBridgeRetryAt_ = GetTickCount64() + softwareBridgeProbeDelayMs_;
+    }
+}
+
+bool Desktop::initSoftwareGdiFallback(std::string* err, bool recoverable) {
+    hdrOutput_ = false;
     wgcBridge_.reset();
     graphics_.reset();
     resetCachedCaptureState();
@@ -226,6 +240,7 @@ bool Desktop::initSoftwareGdiFallback(std::string* err) {
     formats_.Reset();
     processorContext_.Reset();
     video_.Reset();
+    compositedSrv_.Reset();
     compositedRtv_.Reset();
     compositedSurface_.Reset();
     composited_.Reset();
@@ -241,14 +256,18 @@ bool Desktop::initSoftwareGdiFallback(std::string* err) {
     hdr_ = false;
     gdiSecureFallback_ = false;
     softwareGdiFallback_ = true;
+    softwareGdiRecoverable_ = recoverable;
+    probedBridgePid_ = 0;
     fallbackDupDeadline_ = 0;
     colorConvertMode_ = "cpu_bt709";
     nextGdiCaptureAt_ = 0;
+    nextBridgeRetryAt_ = recoverable ? (GetTickCount64() + softwareBridgeProbeDelayMs_) : 0;
     return true;
 }
 
 CaptureResult Desktop::captureSoftwareGdi(unsigned timeout, bool showCursor, std::string* err) {
-    if (checkThreadInputDesktop().mismatch) {
+    const auto sync = checkThreadInputDesktop();
+    if (sync.mismatch) {
         return CaptureResult::DesktopSwitch;
     }
     if (monitor_) {
@@ -261,6 +280,19 @@ CaptureResult Desktop::captureSoftwareGdi(unsigned timeout, bool showCursor, std
         }
     }
     const ULONGLONG now = GetTickCount64();
+    if (shouldProbeSoftwareBridgeRecovery(monitorCapture_, softwareGdiRecoverable_, bridgeUnsupported_,
+                                          sync.attachedToInput && !sync.isSecure, now, nextBridgeRetryAt_)) {
+        const uint32_t pid = WgcBridgeClient::probeServerPid();
+        if (pid != 0u && pid != suppressedBridgePid_) {
+            probedBridgePid_ = pid;
+            return CaptureResult::Recreate;
+        }
+        if (pid == 0u) {
+            suppressedBridgePid_ = 0;
+            softwareBridgeProbeDelayMs_ = kSoftwareBridgeProbeMs;
+        }
+        nextBridgeRetryAt_ = now + softwareBridgeProbeDelayMs_;
+    }
     if (showCursor == lastShowCursor_ && nextGdiCaptureAt_ != 0 && now < nextGdiCaptureAt_) {
         const ULONGLONG remaining = nextGdiCaptureAt_ - now;
         const DWORD waitMs = static_cast<DWORD>(std::min<ULONGLONG>(timeout, remaining));

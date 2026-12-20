@@ -38,3 +38,36 @@ tailremote tailnet system                       # back to the system client
 State lives in `~/Library/Application Support/TailRemote/tailnet/` (node key, `tsnet.log`).
 `TAILREMOTE_TS_AUTHKEY` logs in with an auth key instead of the URL. The tailnet needs
 MagicDNS and HTTPS Certificates enabled.
+
+## Keeping up with upstream
+
+Everything fork-specific lives in `tsembed/`, `macos/Sources/CTSEmbed/` and
+`macos/Sources/TailRemote/EmbeddedTailnet.swift`. Upstream files carry only one-line hooks,
+each marked `// fork:`, plus the conditional link in `macos/Package.swift` and the media relay
+in `TailRTCBackend.swift`:
+
+| File | Hook |
+| --- | --- |
+| `TSAccess.swift` | `executable()` returns `EmbeddedTailnet.cliPath`; `run()` hands that path's commands to `EmbeddedTailnet.run` |
+| `TailscaleProxyPeer.swift` | in embedded mode the only trusted loopback proxy is this process (the in-process HTTPS proxy) |
+| `Updater.swift` | no updates in embedded mode (an official build has no embedded tailnet) |
+| `App.swift` | `tailremote tailnet …` is handled before the upstream CLI |
+| `Media/TailRTCBackend.swift` | start / stop the UDP relay, strip remote candidates, `tailscale_only` off |
+| `Package.swift` | link `libtsembed.a` and define `TAILREMOTE_TSEMBED` when it exists |
+
+`EmbeddedTailnet.run` answers the only CLI commands TSAccess issues (`status --json`,
+`serve status --json`, `serve --bg --https=N URL`), so upstream changes to how TSAccess uses
+them need no fork change as long as the commands stay the same.
+
+Only when an upstream release is worth having (the fork does not track every release):
+
+```bash
+git fetch upstream --tags
+git merge vX.Y.Z                                   # conflicts are only ever in the hooks above
+git grep -n 'fork:' macos/Sources                  # every hook still present
+tsembed/build.sh && macos/build.sh
+TAILREMOTE_SETTINGS_PATH=$(mktemp) swift test --package-path macos   # upstream suite, system mode
+```
+
+Run the tests with a throwaway settings file: on a Mac where embedded mode is on, the real
+settings make the updater and loopback-proxy tests take the embedded branches.
