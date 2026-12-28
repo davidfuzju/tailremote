@@ -7,3 +7,6 @@ macos/dist/
 __pycache__/
 dist/
 tailrtc/.deps/
+
+.claude/settings.local.json
+.claude/worktrees/
