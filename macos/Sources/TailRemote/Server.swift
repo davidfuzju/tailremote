@@ -101,6 +101,7 @@ actor HostHTTPServer {
     private let createUpload: UploadCreator
     private let downloadLookup: DownloadLookup
     private let appleTouchIconProvider: (@Sendable () -> Data?)?
+    private let embeddedProxyKey: String?
     private let tailscaleProxyVerifier: TailscaleProxyVerifier
     nonisolated let localKey: String
     private let localKeyURL: URL?
@@ -157,6 +158,7 @@ actor HostHTTPServer {
         tailscaleProxyVerifier: @escaping TailscaleProxyVerifier = {
             TailscaleProxyPeer.isTrustedLoopbackProxy(clientIP: $0, clientPort: $1, serverPort: $2)
         },
+        embeddedProxyKey: String? = nil,
         localKey: String = LocalKeyStore.generateKey(),
         localKeyURL: URL? = nil
     ) {
@@ -168,6 +170,7 @@ actor HostHTTPServer {
         self.downloadLookup = downloadLookup
         self.appleTouchIconProvider = appleTouchIconProvider
         self.tailscaleProxyVerifier = tailscaleProxyVerifier
+        self.embeddedProxyKey = embeddedProxyKey
         self.localKey = localKey
         self.localKeyURL = localKeyURL
     }
@@ -314,6 +317,15 @@ actor HostHTTPServer {
 
     // MARK: - Loopback & Tailscale Serve Handler
 
+    private func isTrustedProxy(_ request: HTTPRequest, serverPort: UInt16) -> Bool {
+        if let key = embeddedProxyKey {
+            guard TailscaleProxyPeer.isLoopbackIP(request.clientIP),
+                  let supplied = request.headers["x-tailremote-proxy"] else { return false }
+            return DirectNetworkConfig.constantTimeEqual(supplied, key)
+        }
+        return tailscaleProxyVerifier(request.clientIP, request.clientPort, serverPort)
+    }
+
     private func httpResponse(to request: HTTPRequest) async -> HostResponse {
         let headers = request.headers
         // Serve passes the original authority. Never accept a public Funnel request.
@@ -330,7 +342,7 @@ actor HostHTTPServer {
         let isVerifiedRemote = !local
             && origin == remoteOrigin
             && headers["x-forwarded-for"] != nil
-            && boundPort.map { tailscaleProxyVerifier(request.clientIP, request.clientPort, $0) } == true
+            && boundPort.map { isTrustedProxy(request, serverPort: $0) } == true
         guard local || isVerifiedRemote else {
             return .error("Unknown host.", status: 403)
         }

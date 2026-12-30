@@ -42,14 +42,12 @@ MagicDNS and HTTPS Certificates enabled.
 ## Keeping up with upstream
 
 Everything fork-specific lives in `tsembed/`, `macos/Sources/CTSEmbed/` and
-`macos/Sources/TailRemote/EmbeddedTailnet.swift`. Upstream files carry only one-line hooks,
-each marked `// fork:`, plus the conditional link in `macos/Package.swift` and the media relay
-in `TailRTCBackend.swift`:
+`macos/Sources/TailRemote/EmbeddedTailnet.swift`. The integration points are:
 
 | File | Hook |
 | --- | --- |
 | `TSAccess.swift` | `executable()` returns `EmbeddedTailnet.cliPath`; `run()` hands that path's commands to `EmbeddedTailnet.run` |
-| `TailscaleProxyPeer.swift` | in embedded mode the only trusted loopback proxy is this process (the in-process HTTPS proxy) |
+| `Server.swift` | the embedded proxy overwrites `X-TailRemote-Proxy` with a per-process key, checked on loopback instead of scanning processes for each connection |
 | `Updater.swift` | the manifest is the fork's own `latest.json` on GitHub Releases (td builds) |
 | `App.swift` | `tailremote tailnet …` is handled before the upstream CLI |
 | `Media/TailRTCBackend.swift` | start / stop the UDP relay, strip remote candidates, `tailscale_only` off |

@@ -76,6 +76,9 @@ enum EmbeddedTailnet {
 
     static var isEnabled: Bool { isAvailable && config.enabled }
 
+    // Process-only credential for requests from our Go proxy. Never reuse the local API key.
+    static let proxyKey = LocalKeyStore.generateKey()
+
     static var stateDirectory: URL {
         SettingsStore.defaultURL.deletingLastPathComponent().appending(path: "tailnet", directoryHint: .isDirectory)
     }
@@ -193,7 +196,11 @@ enum EmbeddedTailnet {
     static func serveHTTPS(port: Int, target: URL) throws {
         try ensureStarted()
         #if TAILREMOTE_TSEMBED
-        let rc = target.absoluteString.withCString { tsembed_serve_https(Int32(port), UnsafeMutablePointer(mutating: $0)) }
+        let rc = target.absoluteString.withCString { url in
+            proxyKey.withCString { key in
+                tsembed_serve_https(Int32(port), UnsafeMutablePointer(mutating: url), UnsafeMutablePointer(mutating: key))
+            }
+        }
         guard rc == 0 else { throw TSAccess.AccessError(lastError(), isTransient: true) }
         lock.withLock { _ = servedPorts.insert(port) }
         #endif

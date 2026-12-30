@@ -44,7 +44,6 @@ enum TailscaleProxyPeer {
 
     static func isTrustedLoopbackProxy(clientIP: String, clientPort: UInt16, serverPort: UInt16) -> Bool {
         guard clientPort > 0, serverPort > 0, isLoopbackIP(clientIP) else { return false }
-        if EmbeddedTailnet.isEnabled { return findSameUserClientPID(clientPort: clientPort, serverPort: serverPort) == getpid() } // fork: embedded tailnet
 
         return evaluateLoopbackProxy(
             clientPort: clientPort,

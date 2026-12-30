@@ -11,7 +11,7 @@ void tsembed_free(char *p);
 int tsembed_start(char *dir, char *hostname, char *auth_key, char *control_url);
 int tsembed_close(void);
 char *tsembed_status_json(void);
-int tsembed_serve_https(int port, char *target);
+int tsembed_serve_https(int port, char *target, char *proxy_key);
 int tsembed_udp_relay_start(int local_port);
 int tsembed_udp_relay_stop(int local_port);
 

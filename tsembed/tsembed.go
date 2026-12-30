@@ -173,7 +173,7 @@ func tsembed_status_json() *C.char {
 // X-Forwarded-For carries the viewer's tailnet IP, as with `tailscale serve`.
 //
 //export tsembed_serve_https
-func tsembed_serve_https(port C.int, target *C.char) C.int {
+func tsembed_serve_https(port C.int, target, proxyKey *C.char) C.int {
 	mu.Lock()
 	defer mu.Unlock()
 	s, err := server()
@@ -188,6 +188,10 @@ func tsembed_serve_https(port C.int, target *C.char) C.int {
 	if err != nil {
 		return setErr(err)
 	}
+	key := C.GoString(proxyKey)
+	if key == "" || u.Scheme != "http" || u.Hostname() != "127.0.0.1" {
+		return setErr(errors.New("embedded proxy requires a key and a loopback target"))
+	}
 	ln, err := s.ListenTLS("tcp", ":"+strconv.Itoa(p))
 	if err != nil {
 		return setErr(err)
@@ -196,7 +200,8 @@ func tsembed_serve_https(port C.int, target *C.char) C.int {
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(u)
 			r.Out.Host = r.In.Host
-			r.SetXForwarded() // replaces any client-supplied X-Forwarded-For
+			r.Out.Header.Set("X-TailRemote-Proxy", key) // overwrite any viewer-supplied value
+			r.SetXForwarded()                           // replaces any client-supplied X-Forwarded-For
 		},
 		FlushInterval: -1,
 		ErrorLog:      nil,

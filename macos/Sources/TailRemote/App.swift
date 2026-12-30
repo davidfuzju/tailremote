@@ -124,6 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return (entry.url, entry.name)
                 }
             },
+            embeddedProxyKey: EmbeddedTailnet.isEnabled ? EmbeddedTailnet.proxyKey : nil,
             localKeyURL: localKeyURL
         )
         host.onDirectConfigChanged = { [server] config, done in

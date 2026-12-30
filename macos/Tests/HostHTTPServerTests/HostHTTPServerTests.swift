@@ -380,6 +380,45 @@ final class HostHTTPServerTests: XCTestCase {
         XCTAssertEqual(try client.response().status, 403)
     }
 
+    func testEmbeddedProxyAuthenticatesConcurrentRequestsWithoutLocalPrivileges() async throws {
+        let key = LocalKeyStore.generateKey()
+        let embedded = HostHTTPServer(
+            webRoot: root.appendingPathComponent("Web"), port: 0,
+            handler: { try .json(["local": $0.local]) },
+            createUpload: { _, _, _, _, _, _ in throw SocketFailure("unused") },
+            downloadLookup: { _ in nil },
+            tailscaleProxyVerifier: { _, _, _ in XCTFail("Unexpected system proxy lookup"); return false },
+            embeddedProxyKey: key
+        )
+        let task = Task { try await embedded.run() }
+        defer { task.cancel() }
+        try await embedded.waitUntilListening()
+        let boundPort = await embedded.listeningPort
+        let port = try XCTUnwrap(boundPort)
+        await embedded.setRemoteURL(URL(string: "https://host.tailnet.test:7443"))
+        var headers = ["Host": "host.tailnet.test:7443", "X-Forwarded-For": "100.64.0.9"]
+        XCTAssertEqual(try request("/api/state", headers: headers, on: port).status, 403)
+        headers["X-TailRemote-Proxy"] = embedded.localKey
+        XCTAssertEqual(try request("/api/state", headers: headers, on: port).status, 403)
+        headers["X-TailRemote-Proxy"] = key
+        XCTAssertEqual(try request("/api/offer", method: "POST", headers: headers, on: port).status, 403)
+        let valid = headers
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<16 {
+                group.addTask {
+                    let response = try await HTTPFileIO.run {
+                        try self.request("/api/state", headers: valid, on: port)
+                    }
+                    XCTAssertEqual(response.status, 200)
+                    XCTAssertEqual(response.json["local"] as? Bool, false)
+                }
+            }
+            try await group.waitForAll()
+        }
+        await embedded.stop()
+        _ = await task.result
+    }
+
     func testLoopbackTailscaleProxyPeerVerificationRejectsLocalProcessAndAcceptsVerifiedProxy() async throws {
         let webRoot = root.appendingPathComponent("Web")
         let strictServer = HostHTTPServer(
