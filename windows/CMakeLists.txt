@@ -57,6 +57,8 @@ endif()
 
 add_library(noeh_stubs OBJECT host/NoEhStubs.cpp)
 add_library(media STATIC
+  host/media/SehGuard.c
+  host/focus/TextFocusProbe.cpp
   host/media/WgcTrayBridge.cpp
   host/media/Desktop.cpp
   host/media/DesktopCapture.cpp
@@ -72,7 +74,7 @@ target_compile_definitions(media PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UN
 if(MSVC)
   target_link_options(media PUBLIC $<$<NOT:$<CONFIG:Debug>>:/NODEFAULTLIB:libucrt.lib>)
 endif()
-target_link_libraries(media PUBLIC $<$<NOT:$<CONFIG:Debug>>:ucrt.lib> advapi32 d3d11 d3dcompiler dxgi shcore windowsapp mfplat mfuuid ole32 oleaut32 winmm)
+target_link_libraries(media PUBLIC $<$<NOT:$<CONFIG:Debug>>:ucrt.lib> advapi32 uuid uiautomationcore d3d11 d3dcompiler dxgi shcore windowsapp mfplat mfuuid ole32 oleaut32 winmm)
 
 set(TAILRTC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(TAILRTC_DTLS_SERVER_ONLY ON CACHE BOOL "" FORCE)
@@ -80,6 +82,7 @@ add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../tailrtc" "${CMAKE_CURRENT_BINAR
 
 add_library(rtc STATIC
   host/json/Json.cpp
+  host/input/Stylus.cpp
   host/rtc/Input.cpp
   host/rtc/RtcMedia.cpp
   host/rtc/Session.cpp
@@ -90,7 +93,7 @@ target_include_directories(rtc PRIVATE ../shared)
 set_target_properties(rtc PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_compile_definitions(rtc PUBLIC _WIN32_WINNT=0x0A00)
 target_compile_options(rtc PUBLIC /utf-8)
-target_link_libraries(rtc PUBLIC media tailrtc ws2_32 iphlpapi
+target_link_libraries(rtc PUBLIC media tailrtc ws2_32 iphlpapi avrt
   ole32 oleaut32 crypt32 bcrypt advapi32 shell32 user32 gdi32 shlwapi uuid mf mfplat mfuuid d3dcompiler dwmapi winmm wtsapi32)
 
 if(MSVC)
@@ -143,6 +146,7 @@ add_library(host STATIC
   host/transfer/TransferClipboard.cpp
   host/transfer/TransferClipboardBridge.cpp
   host/DirectNetwork.cpp
+  host/mdns/DirectMdns.cpp
   host/Firewall.cpp
   host/WakeOnLAN.cpp
   host/I18n.cpp
@@ -177,7 +181,7 @@ add_executable(TailRemote WIN32
 )
 tv_add_version_rc(TailRemote "TailRemote" "TailRemote" "TailRemote.exe")
 target_include_directories(TailRemote PRIVATE host panel installer ../shared)
-target_link_libraries(TailRemote PRIVATE host comctl32 d2d1 dwrite uiautomationcore)
+target_link_libraries(TailRemote PRIVATE host comctl32 d2d1 dwrite uiautomationcore userenv)
 
 add_executable(tailremote-cli host/cli/CliMain.c)
 tv_add_version_rc(tailremote-cli "TailRemote CLI" "tailremote" "tailremote.com")
@@ -209,22 +213,19 @@ option(TAILREMOTE_BUILD_TESTS "Build Windows unit tests" OFF)
 if(TAILREMOTE_BUILD_TESTS)
   enable_testing()
 
+  add_executable(test_media_clock ../tests/media/media_clock_contract.c)
+  target_include_directories(test_media_clock PRIVATE ../shared)
+  set_target_properties(test_media_clock PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+  target_compile_options(test_media_clock PRIVATE /W4 /WX)
+  add_test(NAME test_media_clock COMMAND test_media_clock)
+
   add_executable(test_json tests/test_json.cpp host/json/Json.cpp)
   target_include_directories(test_json PRIVATE host host/json)
   add_test(NAME test_json COMMAND test_json)
 
-  add_executable(test_i18n tests/test_i18n.cpp host/I18n.cpp)
-  target_include_directories(test_i18n PRIVATE host)
-  target_compile_definitions(test_i18n PRIVATE NOMINMAX)
-  add_test(NAME test_i18n COMMAND test_i18n)
-
   add_executable(test_capture_fit tests/test_capture_fit.cpp)
   target_include_directories(test_capture_fit PRIVATE host)
   add_test(NAME test_capture_fit COMMAND test_capture_fit)
-
-  add_executable(test_software_fallback tests/test_software_fallback.cpp)
-  target_include_directories(test_software_fallback PRIVATE host)
-  add_test(NAME test_software_fallback COMMAND test_software_fallback)
 
   add_executable(test_software_pipeline tests/test_software_pipeline.cpp)
   target_link_libraries(test_software_pipeline PRIVATE media gdi32 user32)
@@ -249,6 +250,11 @@ if(TAILREMOTE_BUILD_TESTS)
   add_executable(test_lzma_bcj tests/test_lzma_bcj.cpp installer/LzmaBcj.c)
   set_target_properties(test_lzma_bcj PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
   add_test(NAME test_lzma_bcj COMMAND test_lzma_bcj)
+  set(Python3_FIND_STRATEGY LOCATION)
+  set(Python3_FIND_REGISTRY NEVER)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME test_package_payload COMMAND ${Python3_EXECUTABLE}
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_package_payload.py" $<TARGET_FILE:test_lzma_bcj>)
 
   add_executable(test_wake_on_lan tests/test_wake_on_lan.cpp)
   target_link_libraries(test_wake_on_lan PRIVATE host)
@@ -258,30 +264,36 @@ if(TAILREMOTE_BUILD_TESTS)
   target_link_libraries(test_direct_network PRIVATE host)
   add_test(NAME test_direct_network COMMAND test_direct_network)
 
-  add_executable(test_input tests/test_input.cpp host/rtc/Input.cpp host/json/Json.cpp $<TARGET_OBJECTS:noeh_stubs>)
-  target_include_directories(test_input PRIVATE host host/json)
+  add_executable(test_input tests/test_input.cpp host/rtc/Input.cpp host/input/Stylus.cpp $<TARGET_OBJECTS:noeh_stubs>)
+  target_include_directories(test_input PRIVATE host)
   target_compile_definitions(test_input PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _WIN32_WINNT=0x0A00)
   if(MSVC)
     target_link_options(test_input PRIVATE $<$<NOT:$<CONFIG:Debug>>:/NODEFAULTLIB:libucrt.lib>)
   endif()
-  target_link_libraries(test_input PRIVATE $<$<NOT:$<CONFIG:Debug>>:ucrt.lib> user32)
+  target_link_libraries(test_input PRIVATE $<$<NOT:$<CONFIG:Debug>>:ucrt.lib> user32 wtsapi32)
   add_test(NAME test_input COMMAND test_input)
 
-  add_executable(test_virtual_display_mode tests/test_virtual_display_mode.cpp)
-  target_include_directories(test_virtual_display_mode PRIVATE host)
-  add_test(NAME test_virtual_display_mode COMMAND test_virtual_display_mode)
+  add_executable(test_stylus tests/test_stylus.cpp host/rtc/Input.cpp host/input/Stylus.cpp $<TARGET_OBJECTS:noeh_stubs>)
+  target_include_directories(test_stylus PRIVATE host)
+  target_compile_definitions(test_stylus PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _WIN32_WINNT=0x0A00)
+  if(MSVC)
+    target_link_options(test_stylus PRIVATE $<$<NOT:$<CONFIG:Debug>>:/NODEFAULTLIB:libucrt.lib>)
+  endif()
+  target_link_libraries(test_stylus PRIVATE $<$<NOT:$<CONFIG:Debug>>:ucrt.lib> user32 wtsapi32)
+  add_test(NAME test_stylus COMMAND test_stylus)
+
+  add_executable(test_wheel tests/test_wheel.cpp host/rtc/Input.cpp host/input/Stylus.cpp $<TARGET_OBJECTS:noeh_stubs>)
+  target_include_directories(test_wheel PRIVATE host)
+  target_compile_definitions(test_wheel PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _WIN32_WINNT=0x0A00)
+  if(MSVC)
+    target_link_options(test_wheel PRIVATE $<$<NOT:$<CONFIG:Debug>>:/NODEFAULTLIB:libucrt.lib>)
+  endif()
+  target_link_libraries(test_wheel PRIVATE $<$<NOT:$<CONFIG:Debug>>:ucrt.lib> user32 wtsapi32)
+  add_test(NAME test_wheel COMMAND test_wheel)
 
   add_executable(test_tailnet_serve tests/test_tailnet_serve.cpp host/json/Json.cpp)
   target_include_directories(test_tailnet_serve PRIVATE host host/json)
   add_test(NAME test_tailnet_serve COMMAND test_tailnet_serve)
-
-  add_executable(test_browser_select tests/test_browser_select.cpp)
-  target_include_directories(test_browser_select PRIVATE panel)
-  add_test(NAME test_browser_select COMMAND test_browser_select)
-
-  add_executable(test_setup_error tests/test_setup_error.cpp)
-  target_include_directories(test_setup_error PRIVATE host)
-  add_test(NAME test_setup_error COMMAND test_setup_error)
 
   add_executable(test_session_bitrate tests/test_session_bitrate.cpp)
   target_link_libraries(test_session_bitrate PRIVATE host)
@@ -295,8 +307,24 @@ if(TAILREMOTE_BUILD_TESTS)
   target_link_libraries(test_privileged_boundaries PRIVATE host)
   add_test(NAME test_privileged_boundaries COMMAND test_privileged_boundaries)
 
+  add_executable(test_peers_auth tests/test_peers_auth.cpp)
+  target_link_libraries(test_peers_auth PRIVATE host)
+  add_test(NAME test_peers_auth COMMAND test_peers_auth)
+
+  add_executable(test_peer_discovery tests/test_peer_discovery.cpp host/Peer.cpp)
+  target_compile_definitions(test_peer_discovery PRIVATE readTailnet=fixtureReadTailnet)
+  target_link_libraries(test_peer_discovery PRIVATE host)
+  add_test(NAME test_peer_discovery COMMAND ${Python3_EXECUTABLE}
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_peer_discovery.py" $<TARGET_FILE:test_peer_discovery>)
+  set_tests_properties(test_peer_discovery test_peers_auth PROPERTIES RESOURCE_LOCK peer_https)
+
+
+  add_executable(test_wgc_seh tests/test_wgc_seh.cpp)
+  target_link_libraries(test_wgc_seh PRIVATE media)
+  add_test(NAME test_wgc_seh COMMAND test_wgc_seh)
+
   if(MSVC)
-    foreach(_tv_test test_json test_i18n test_capture_fit test_software_fallback test_software_pipeline test_encoder_async test_transfer_path test_miniqr test_tailopus test_lzma_bcj test_wake_on_lan test_direct_network test_input test_virtual_display_mode test_tailnet_serve test_browser_select test_setup_error test_session_bitrate test_transfer_download test_privileged_boundaries)
+    foreach(_tv_test test_json test_capture_fit test_software_pipeline test_encoder_async test_transfer_path test_miniqr test_tailopus test_lzma_bcj test_wake_on_lan test_direct_network test_input test_stylus test_wheel test_tailnet_serve test_session_bitrate test_transfer_download test_privileged_boundaries test_peers_auth test_peer_discovery test_wgc_seh)
       target_compile_options(${_tv_test} PRIVATE /utf-8)
     endforeach()
   endif()

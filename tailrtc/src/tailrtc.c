@@ -153,35 +153,28 @@ static int offer_video_send_enabled(const tailrtc_sdp_offer_t *offer)
 void tailrtc_free_resources(tailrtc_t *rtc)
 {
     tailrtc_srtp_t *srtp = atomic_exchange_explicit(&rtc->srtp, NULL, memory_order_acq_rel);
-    if (srtp) {
-        tailrtc_srtp_destroy(srtp);
+    if (srtp) tailrtc_srtp_destroy(srtp);
+    if (rtc->sctp) { tailrtc_sctp_destroy(rtc->sctp); rtc->sctp = NULL; }
+    if (rtc->dtls) { tailrtc_dtls_destroy(rtc->dtls); rtc->dtls = NULL; }
+#if defined(_WIN32)
+    if (tailrtc_sock_is_valid(rtc->sock) && rtc->sock_event && rtc->sock_event != WSA_INVALID_EVENT) {
+        (void)WSAEventSelect(rtc->sock, NULL, 0);
     }
-    if (rtc->sctp) {
-        tailrtc_sctp_destroy(rtc->sctp);
-        rtc->sctp = NULL;
-    }
-    if (rtc->dtls) {
-        tailrtc_dtls_destroy(rtc->dtls);
-        rtc->dtls = NULL;
-    }
+#endif
     if (tailrtc_sock_is_valid(rtc->sock)) {
         tailrtc_sock_close(rtc->sock);
         rtc->sock = TAILRTC_INVALID_SOCK;
     }
 #if defined(_WIN32)
-    if (tailrtc_sock_is_valid(rtc->wake_sock)) {
-        tailrtc_sock_close(rtc->wake_sock);
-        rtc->wake_sock = TAILRTC_INVALID_SOCK;
+    if (rtc->sock_event && rtc->sock_event != WSA_INVALID_EVENT) {
+        (void)WSACloseEvent(rtc->sock_event);
+        rtc->sock_event = NULL;
     }
+    if (rtc->wake_event) { CloseHandle(rtc->wake_event); rtc->wake_event = NULL; }
+    if (rtc->pacer_timer) { CloseHandle(rtc->pacer_timer); rtc->pacer_timer = NULL; }
 #else
-    if (rtc->wake_pipe[0] >= 0) {
-        close(rtc->wake_pipe[0]);
-        rtc->wake_pipe[0] = -1;
-    }
-    if (rtc->wake_pipe[1] >= 0) {
-        close(rtc->wake_pipe[1]);
-        rtc->wake_pipe[1] = -1;
-    }
+    if (rtc->wake_pipe[0] >= 0) { close(rtc->wake_pipe[0]); rtc->wake_pipe[0] = -1; }
+    if (rtc->wake_pipe[1] >= 0) { close(rtc->wake_pipe[1]); rtc->wake_pipe[1] = -1; }
 #endif
 
     tailrtc_mutex_destroy(&rtc->send_lock);
@@ -206,27 +199,17 @@ tailrtc_t *tailrtc_create(const tailrtc_config_t *config)
         return NULL;
     }
     rtc->sock = TAILRTC_INVALID_SOCK;
-#if defined(_WIN32)
-    rtc->wake_sock = TAILRTC_INVALID_SOCK;
-#else
+#if !defined(_WIN32)
     rtc->wake_pipe[0] = -1;
     rtc->wake_pipe[1] = -1;
 #endif
     rtc->rtx_seq = 1u;
     rtc->twcc_seq = 1u;
 
-    if (config) {
-        rtc->config = *config;
-    }
-    if (rtc->config.mtu == 0) {
-        rtc->config.mtu = 1200u;
-    }
-    if (rtc->config.max_bitrate_bps == 0) {
-        rtc->config.max_bitrate_bps = 25000000u;
-    }
-    if (rtc->config.min_bitrate_bps == 0) {
-        rtc->config.min_bitrate_bps = 300000u;
-    }
+    if (config) rtc->config = *config;
+    if (rtc->config.mtu == 0) rtc->config.mtu = 1200u;
+    if (rtc->config.max_bitrate_bps == 0) rtc->config.max_bitrate_bps = 25000000u;
+    if (rtc->config.min_bitrate_bps == 0) rtc->config.min_bitrate_bps = 300000u;
 
     tailrtc_mutex_init(&rtc->send_lock);
     tailrtc_mutex_init(&rtc->audio_lock);
@@ -236,6 +219,8 @@ tailrtc_t *tailrtc_create(const tailrtc_config_t *config)
     atomic_init(&rtc->tailscale_only, rtc->config.tailscale_only ? 1 : 0);
     atomic_init(&rtc->srtp, NULL);
     atomic_init(&rtc->peer_max_dc_msg_size, 65536u);
+    atomic_init(&rtc->packets_sent, 0);
+    atomic_init(&rtc->bytes_sent, 0);
     atomic_init(&rtc->audio_head, 0);
     atomic_init(&rtc->audio_tail, 0);
     atomic_init(&rtc->video_enabled, 0);
@@ -315,25 +300,23 @@ tailrtc_t *tailrtc_create(const tailrtc_config_t *config)
     (void)tailrtc_setsockopt(rtc->sock, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
 
 #if defined(_WIN32)
-    rtc->wake_sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (!tailrtc_sock_is_valid(rtc->wake_sock)) {
+    rtc->sock_event = WSACreateEvent();
+    rtc->wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    rtc->pacer_timer = CreateWaitableTimerExW(
+        NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!rtc->pacer_timer) {
+        rtc->pacer_timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
+    }
+    if (!rtc->pacer_timer) {
+        rtc->pacer_timer = CreateWaitableTimerW(NULL, FALSE, NULL);
+    }
+    if (!rtc->sock_event || rtc->sock_event == WSA_INVALID_EVENT ||
+        !rtc->wake_event || !rtc->pacer_timer ||
+        WSAEventSelect(rtc->sock, rtc->sock_event, FD_READ) == SOCKET_ERROR) {
         tailrtc_destroy(rtc);
         return NULL;
     }
-    struct sockaddr_in wake_addr;
-    memset(&wake_addr, 0, sizeof(wake_addr));
-    wake_addr.sin_family = AF_INET;
-    wake_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    wake_addr.sin_port = 0;
-    socklen_t wake_len = sizeof(wake_addr);
-    if (bind(rtc->wake_sock, (struct sockaddr *)&wake_addr, sizeof(wake_addr)) != 0 ||
-        getsockname(rtc->wake_sock, (struct sockaddr *)&wake_addr, &wake_len) != 0 ||
-        connect(rtc->wake_sock, (struct sockaddr *)&wake_addr, wake_len) != 0) {
-        tailrtc_destroy(rtc);
-        return NULL;
-    }
-    set_nonblocking(rtc->wake_sock);
-    disable_udp_connreset(rtc->wake_sock);
+    rtc->sock_event_mask = FD_READ;
 #else
     if (pipe(rtc->wake_pipe) != 0) {
         tailrtc_destroy(rtc);
@@ -458,6 +441,50 @@ void tailrtc_set_bitrate_limits(tailrtc_t *rtc, uint32_t min_bps, uint32_t max_b
     tailrtc_wake_io_thread(rtc);
 }
 
+static int generate_session_answer(const tailrtc_t *rtc,
+                                   const tailrtc_sdp_offer_t *offer,
+                                   int accept_audio,
+                                   int accept_application,
+                                   const char *const *host_ips,
+                                   size_t host_ip_count,
+                                   char *answer_buf,
+                                   size_t answer_cap)
+{
+    const char *filtered_ips[TAILRTC_MAX_CANDIDATES];
+    if (!rtc->is_dual_stack) {
+        size_t n = 0;
+        for (size_t i = 0; i < host_ip_count && n < TAILRTC_MAX_CANDIDATES; i++) {
+            struct in_addr a4;
+            if (host_ips[i] && inet_pton(AF_INET, host_ips[i], &a4) == 1) {
+                filtered_ips[n++] = host_ips[i];
+            }
+        }
+        if (n == 0) {
+            return -1;
+        }
+        host_ips = filtered_ips;
+        host_ip_count = n;
+    }
+
+    tailrtc_sdp_answer_params_t ap;
+    memset(&ap, 0, sizeof(ap));
+    ap.offer = offer;
+    ap.local_ufrag = rtc->local_ufrag;
+    ap.local_pwd = rtc->local_pwd;
+    ap.local_fingerprint = tailrtc_dtls_fingerprint(rtc->dtls);
+    ap.local_is_dtls_server = rtc->local_is_dtls_server;
+    ap.video_ssrc = rtc->video_ssrc;
+    ap.rtx_ssrc = rtc->rtx_ssrc;
+    ap.audio_ssrc = rtc->audio_ssrc;
+    ap.accept_audio = accept_audio;
+    ap.accept_application = accept_application;
+    ap.sdp_version = rtc->sdp_version;
+    ap.local_port = rtc->local_port;
+    ap.host_ips = host_ips;
+    ap.host_ip_count = host_ip_count;
+    return tailrtc_sdp_generate_answer(&ap, answer_buf, answer_cap);
+}
+
 int tailrtc_handle_offer(tailrtc_t *rtc,
                          const char *offer_sdp,
                          const char *const *host_ips,
@@ -540,6 +567,11 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
         atomic_store_explicit(&rtc->audio_enabled, 1, memory_order_release);
     }
 
+    if (rtc->sctp) {
+        tailrtc_sctp_destroy(rtc->sctp);
+        rtc->sctp = NULL;
+    }
+
     if (rtc->offer.has_application) {
         uint32_t max_dc = rtc->offer.max_message_size ? rtc->offer.max_message_size : 65536u;
         if (max_dc > TAILRTC_SCTP_MAX_MSG_SIZE) {
@@ -573,27 +605,21 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
                            rtc->offer.remote_fingerprint,
                            tailrtc_dtls_udp_send_cb,
                            rtc) != 0) {
+        if (rtc->sctp) {
+            tailrtc_sctp_destroy(rtc->sctp);
+            rtc->sctp = NULL;
+        }
         return -4;
     }
 
-    tailrtc_sdp_answer_params_t ap;
-    memset(&ap, 0, sizeof(ap));
-    ap.offer = &rtc->offer;
-    ap.local_ufrag = rtc->local_ufrag;
-    ap.local_pwd = rtc->local_pwd;
-    ap.local_fingerprint = tailrtc_dtls_fingerprint(rtc->dtls);
-    ap.local_is_dtls_server = rtc->local_is_dtls_server;
-    ap.video_ssrc = rtc->video_ssrc;
-    ap.rtx_ssrc = rtc->rtx_ssrc;
-    ap.audio_ssrc = rtc->audio_ssrc;
-    ap.accept_audio = audio_enabled;
-    ap.accept_application = rtc->offer.has_application ? 1 : 0;
-    ap.sdp_version = rtc->sdp_version;
-    ap.local_port = rtc->local_port;
-    ap.host_ips = host_ips;
-    ap.host_ip_count = host_ip_count;
-
-    if (tailrtc_sdp_generate_answer(&ap, answer_buf, answer_cap) != 0) {
+    if (generate_session_answer(rtc, &rtc->offer, audio_enabled,
+                                rtc->offer.has_application ? 1 : 0,
+                                host_ips, host_ip_count,
+                                answer_buf, answer_cap) != 0) {
+        if (rtc->sctp) {
+            tailrtc_sctp_destroy(rtc->sctp);
+            rtc->sctp = NULL;
+        }
         return -5;
     }
 
@@ -667,24 +693,10 @@ int tailrtc_renegotiate_offer(tailrtc_t *rtc,
     rtc->sdp_version++;
 
     int audio_enabled = tailrtc_sdp_audio_send_enabled(&new_offer);
-    tailrtc_sdp_answer_params_t ap;
-    memset(&ap, 0, sizeof(ap));
-    ap.offer = &new_offer;
-    ap.local_ufrag = rtc->local_ufrag;
-    ap.local_pwd = rtc->local_pwd;
-    ap.local_fingerprint = tailrtc_dtls_fingerprint(rtc->dtls);
-    ap.local_is_dtls_server = rtc->local_is_dtls_server;
-    ap.video_ssrc = rtc->video_ssrc;
-    ap.rtx_ssrc = rtc->rtx_ssrc;
-    ap.audio_ssrc = rtc->audio_ssrc;
-    ap.accept_audio = audio_enabled;
-    ap.accept_application = (new_offer.has_application && rtc->sctp != NULL) ? 1 : 0;
-    ap.sdp_version = rtc->sdp_version;
-    ap.local_port = rtc->local_port;
-    ap.host_ips = host_ips;
-    ap.host_ip_count = host_ip_count;
-
-    if (tailrtc_sdp_generate_answer(&ap, answer_buf, answer_cap) != 0) {
+    if (generate_session_answer(rtc, &new_offer, audio_enabled,
+                                (new_offer.has_application && rtc->sctp != NULL) ? 1 : 0,
+                                host_ips, host_ip_count,
+                                answer_buf, answer_cap) != 0) {
         return -5;
     }
 
@@ -732,8 +744,8 @@ void tailrtc_get_stats(tailrtc_t *rtc, tailrtc_stats_t *out)
     out->datachannel_open = rtc->sctp ? tailrtc_sctp_is_dc_open(rtc->sctp) : 0;
 
     tailrtc_mutex_lock(&rtc->stats_lock);
-    out->packets_sent = rtc->packets_sent;
-    out->bytes_sent = rtc->bytes_sent;
+    out->packets_sent = atomic_load_explicit(&rtc->packets_sent, memory_order_relaxed);
+    out->bytes_sent = atomic_load_explicit(&rtc->bytes_sent, memory_order_relaxed);
     out->frames_sent = rtc->frames_sent;
     out->keyframes_sent = rtc->keyframes_sent;
     out->pli_count = rtc->pli_count;

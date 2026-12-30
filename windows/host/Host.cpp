@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include "Host.h"
 #include "HostInternal.h"
+#include "mdns/DirectMdns.h"
 #include "DisplayModes.h"
 #include "Firewall.h"
 #include "Service.h"
@@ -9,6 +10,7 @@
 #include "WinFs.h"
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <objbase.h>
 #include <roapi.h>
 #include <thread>
@@ -27,6 +29,48 @@ void replyError(Res& res, std::string_view msg, int status) {
 }
 JsonDoc parseBody(const std::string& text) {
     return JsonDoc::parse(text);
+}
+void registerPeersRoute(http::Server& server, HostState& state, std::function<void()> onLocalRequest) {
+    server.Get("/api/peers", [&state, onLocalRequest = std::move(onLocalRequest)](const Req& r, Res& res) {
+        if (onLocalRequest && state.local && state.local(r)) onLocalRequest();
+        std::vector<TailnetPeer> peers;
+        bool online = false;
+        {
+            std::lock_guard lock(state.mutex);
+            online = !state.net.authority.empty();
+            peers = state.net.peers;
+        }
+        auto writePeers = [&](const std::vector<TailnetPeer>& list, bool complete) {
+            auto outDoc = MutJsonDoc::array();
+            for (const auto& p : list) {
+                auto row = outDoc.root().pushObj();
+                row.set("id", p.id);
+                if (!p.deviceId.empty()) row.set("deviceId", p.deviceId);
+                row.set("name", p.name)
+                   .set("dns", p.dns)
+                   .set("os", p.os)
+                   .set("url", p.url.empty() ? (p.dns.empty() ? std::string() : ("https://" + p.dns + ":7443")) : p.url)
+                   .set("deviceType", p.deviceType.empty() ? "laptop" : p.deviceType)
+                   .set("available", p.available)
+                   .set("canWake", !p.lan.empty())
+                   .set("viewing", p.viewing);
+                if (!p.lan.empty()) {
+                    row.set("mac", p.lan.front().mac)
+                       .set("broadcast", p.lan.front().broadcast)
+                       .set("subnet", p.lan.front().subnet);
+                }
+                if (p.latencyMs) row.set("latencyMs", *p.latencyMs);
+                if (!p.networkPath.empty()) row.set("networkPath", p.networkPath);
+                if (!p.lastSeen.empty()) row.set("lastSeen", p.lastSeen);
+            }
+            res.set_header("X-Discovery-Complete", complete ? "1" : "0");
+            reply(res, outDoc);
+        };
+        if (!online) return writePeers({}, true);
+
+        const bool refresh = r.has_param("refresh") && r.get_param_value("refresh") == "1";
+        writePeers(state.peerCache.get(peers, refresh), true);
+    });
 }
 } // namespace host_detail
 using namespace host_detail;
@@ -80,6 +124,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
     std::atomic_bool directBindPending{false};
     std::unique_ptr<http::Server> directServer;
     std::thread directThread;
+    DirectMdnsAdvertiser directMdns;
 
     auto& mutex = state.mutex;
     auto& net = state.net;
@@ -94,6 +139,50 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
     auto& sessions = state.sessions;
     auto& restorePending = state.restorePending;
     auto& idleSince = state.idleSince;
+
+    auto syncMdnsLocked = [&] {
+        if (test || options || quitting) {
+            directMdns.stop();
+            return;
+        }
+        std::string authority;
+        bool directOn = false;
+        {
+            std::lock_guard lock(mutex);
+            authority = net.authority;
+            directOn = directCfg.enabled;
+        }
+        const bool hasDirect = directOn && directServer && boundDirectPort > 0;
+        std::string hostIP;
+        if (hasDirect) {
+            auto ifaces = listDirectInterfaces();
+            if (!ifaces.empty()) hostIP = ifaces.front().address;
+        }
+        const std::string devId = settings::loadOrCreateDeviceId();
+        if (!authority.empty() && hasDirect && !hostIP.empty()) {
+            directMdns.start(deviceName(), hostIP, boundDirectPort, "http", "https://" + authority, devId);
+            return;
+        }
+        if (!authority.empty()) {
+            uint16_t servePort = 7443;
+            if (auto colon = authority.rfind(':'); colon != std::string::npos) {
+                unsigned long parsed = std::strtoul(authority.c_str() + colon + 1, nullptr, 10);
+                if (parsed > 0 && parsed <= 65535) servePort = static_cast<uint16_t>(parsed);
+            }
+            directMdns.start(deviceName(), {}, servePort, {}, "https://" + authority, devId);
+            return;
+        }
+        if (hasDirect) {
+            directMdns.start(deviceName(), hostIP, boundDirectPort, "http", {}, devId);
+            return;
+        }
+        directMdns.stop();
+    };
+
+    auto syncMdns = [&] {
+        std::lock_guard dlock(directServerMutex);
+        syncMdnsLocked();
+    };
 
     auto refresh = [&] {
         bool wasConnected = false;
@@ -125,8 +214,11 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             current.authority.clear();
             current.error = res.error;
         }
-        std::lock_guard lock(mutex);
-        net = std::move(current);
+        {
+            std::lock_guard lock(mutex);
+            net = std::move(current);
+        }
+        syncMdns();
     };
     state.available = [test, fixtureWindow, testOutput] {
         auto outputs = displays();
@@ -163,21 +255,52 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
     registerTailnetAuth(server, state);
     updaterMgr.setOnStateChanged([&](const updater::RemoteSnapshot& snap) {
         if (quitting) return;
-        auto msgDoc = MutJsonDoc::object();
-        msgDoc.root().set("type", "host-update-state");
-        host_detail::writeUpdateStatus(msgDoc.root().addObj("update"), snap);
-        const std::string msg = msgDoc.dump();
+        uint8_t stateCode = 0;
+        switch (snap.phase) {
+        case updater::RemotePhase::Idle:        stateCode = 0; break;
+        case updater::RemotePhase::Available:   stateCode = 2; break;
+        case updater::RemotePhase::Downloading: stateCode = 3; break;
+        case updater::RemotePhase::Verifying:   stateCode = 4; break;
+        case updater::RemotePhase::Installing:  stateCode = 5; break;
+        case updater::RemotePhase::Error:       stateCode = 6; break;
+        }
+        uint8_t progressPct = 255u;
+        if (std::isfinite(snap.progress)) {
+            const double clamped = std::max(0.0, std::min(1.0, snap.progress));
+            progressPct = static_cast<uint8_t>(std::lround(clamped * 100.0));
+        }
+        const std::string_view avail = (snap.phase != updater::RemotePhase::Idle) ? std::string_view(snap.available) : std::string_view{};
+        const std::string_view err = (snap.phase == updater::RemotePhase::Error) ? std::string_view(snap.error) : std::string_view{};
+        const std::string_view notes = (snap.phase != updater::RemotePhase::Idle) ? std::string_view(snap.notes) : std::string_view{};
+        const uint16_t availLen = static_cast<uint16_t>(std::min<size_t>(avail.size(), 0xFFFFu));
+        const uint16_t errLen = static_cast<uint16_t>(std::min<size_t>(err.size(), 0xFFFFu));
+        const uint16_t notesLen = static_cast<uint16_t>(std::min<size_t>(notes.size(), 0xFFFFu));
+        std::vector<uint8_t> frame;
+        frame.reserve(9u + availLen + errLen + notesLen);
+        frame.push_back(0x16u);
+        frame.push_back(stateCode);
+        frame.push_back(progressPct);
+        frame.push_back(static_cast<uint8_t>(availLen & 0xFFu));
+        frame.push_back(static_cast<uint8_t>((availLen >> 8) & 0xFFu));
+        frame.insert(frame.end(), avail.data(), avail.data() + availLen);
+        frame.push_back(static_cast<uint8_t>(errLen & 0xFFu));
+        frame.push_back(static_cast<uint8_t>((errLen >> 8) & 0xFFu));
+        frame.insert(frame.end(), err.data(), err.data() + errLen);
+        frame.push_back(static_cast<uint8_t>(notesLen & 0xFFu));
+        frame.push_back(static_cast<uint8_t>((notesLen >> 8) & 0xFFu));
+        frame.insert(frame.end(), notes.data(), notes.data() + notesLen);
         std::vector<std::shared_ptr<Session>> targets;
         {
             std::lock_guard lock(mutex);
             targets.reserve(sessions.size());
             for (const auto& [k, active] : sessions) targets.push_back(active.session);
         }
-        for (const auto& s : targets) s->sendMessage(msg);
+        for (const auto& s : targets) s->sendBinary(frame);
     });
 
     auto stopDirectServer = [&] {
         std::lock_guard dlock(directServerMutex);
+        directMdns.stop();
         if (directServer) {
             directServer->stop();
         }
@@ -203,17 +326,20 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             boundDirectPort = 0;
             directBindPending.store(false, std::memory_order_release);
             directFirewallSynced = syncDirectFirewall(0);
-            std::lock_guard lock(mutex);
-            directCfg = next;
-            if (appliedOut) *appliedOut = true;
-            authFailures.clear();
-            if (!directFirewallSynced && persist) {
-                directError = "Could not update Windows Firewall rule";
-                if (applyErr) *applyErr = directError;
-                return false;
+            {
+                std::lock_guard lock(mutex);
+                directCfg = next;
+                if (appliedOut) *appliedOut = true;
+                authFailures.clear();
+                if (!directFirewallSynced && persist) {
+                    directError = "Could not update Windows Firewall rule";
+                    if (applyErr) *applyErr = directError;
+                } else {
+                    directError.clear();
+                }
             }
-            directError.clear();
-            return true;
+            syncMdnsLocked();
+            return directFirewallSynced || !persist;
         }
         if (directServer && boundDirectPort == next.port) {
             if (persist && !saveDirectConfig(next, applyErr)) return false;
@@ -221,17 +347,20 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             if (persist && !directFirewallSynced) {
                 directFirewallSynced = syncDirectFirewall(next.port);
             }
-            std::lock_guard lock(mutex);
-            directCfg = next;
-            if (appliedOut) *appliedOut = true;
-            authFailures.clear();
-            if (!directFirewallSynced && persist) {
-                directError = "Could not update Windows Firewall rule for port " + std::to_string(next.port);
-                if (applyErr) *applyErr = directError;
-                return false;
+            {
+                std::lock_guard lock(mutex);
+                directCfg = next;
+                if (appliedOut) *appliedOut = true;
+                authFailures.clear();
+                if (!directFirewallSynced && persist) {
+                    directError = "Could not update Windows Firewall rule for port " + std::to_string(next.port);
+                    if (applyErr) *applyErr = directError;
+                } else {
+                    directError.clear();
+                }
             }
-            directError.clear();
-            return true;
+            syncMdnsLocked();
+            return directFirewallSynced || !persist;
         }
 
         auto srv = std::make_unique<http::Server>();
@@ -274,6 +403,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         boundDirectPort = next.port;
         directBindPending.store(false, std::memory_order_release);
         directThread = std::move(nextThread);
+        syncMdnsLocked();
         directFirewallSynced = syncDirectFirewall(next.port);
         if (!directFirewallSynced && persist) {
             std::string err = "Could not update Windows Firewall rule for port " + std::to_string(next.port);
@@ -285,106 +415,9 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         return true;
     };
 
-    struct ProgressiveDiscovery {
-        std::mutex mu;
-        std::condition_variable cv;
-        bool running = false;
-        bool finished = false;
-        std::vector<TailnetPeer> partial;
-        std::thread worker;
-    } progDisc;
-    auto joinProgDisc = [&] {
-        std::thread toJoin;
-        {
-            std::lock_guard lock(progDisc.mu);
-            progDisc.cv.notify_all();
-            if (progDisc.worker.joinable()) toJoin = std::move(progDisc.worker);
-        }
-        if (toJoin.joinable()) toJoin.join();
-    };
-
     registerCommonRoutes(server, false, state);
-    server.Get("/api/peers", [&](const Req& r, Res& res){
-        if (!state.local(r)) return replyError(res, "Local settings required", 403);
+    registerPeersRoute(server, state, [&] {
         if (!test) updaterMgr.checkIfStale(resolvedLanguage(), skippedUpdateVersion());
-        std::vector<TailnetPeer> peers;
-        bool online = false;
-        {std::lock_guard lock(mutex); online = !net.authority.empty(); peers = net.peers;}
-        auto writePeers = [&](const std::vector<TailnetPeer>& list, bool complete) {
-            auto outDoc = MutJsonDoc::array();
-            for (const auto& p : list) {
-                auto row = outDoc.root().pushObj();
-                row.set("id", p.id)
-                   .set("name", p.name)
-                   .set("dns", p.dns)
-                   .set("os", p.os)
-                   .set("url", p.url.empty() ? (p.dns.empty() ? std::string() : ("https://" + p.dns + ":7443")) : p.url)
-                   .set("deviceType", p.deviceType.empty() ? "laptop" : p.deviceType)
-                   .set("available", p.available)
-                   .set("canWake", !p.lan.empty())
-                   .set("viewing", p.viewing);
-                if (!p.lan.empty()) {
-                    row.set("mac", p.lan.front().mac)
-                       .set("broadcast", p.lan.front().broadcast)
-                       .set("subnet", p.lan.front().subnet);
-                }
-                if (p.latencyMs) row.set("latencyMs", *p.latencyMs);
-                if (!p.networkPath.empty()) row.set("networkPath", p.networkPath);
-                if (!p.lastSeen.empty()) row.set("lastSeen", p.lastSeen);
-            }
-            res.set_header("X-Discovery-Complete", complete ? "1" : "0");
-            reply(res, outDoc);
-        };
-        if (!online) return writePeers({}, true);
-
-        const bool progressive = r.has_param("progressive") && r.get_param_value("progressive") == "1";
-        if (!progressive) {
-            auto found = availableDesktops(peers);
-            return writePeers(found, true);
-        }
-
-        size_t seen = 0;
-        if (r.has_param("seen")) {
-            auto val = r.get_param_value("seen");
-            uint64_t parsed = 0;
-            auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), parsed);
-            if (ec == std::errc{} && end == val.data() + val.size()) seen = static_cast<size_t>(parsed);
-        }
-        std::thread prevWorker;
-        std::vector<TailnetPeer> snapshot;
-        bool complete = true;
-        {
-            std::unique_lock lock(progDisc.mu);
-            if (!progDisc.running && (!progDisc.finished || seen == 0)) {
-                if (progDisc.worker.joinable()) prevWorker = std::move(progDisc.worker);
-                progDisc.running = true;
-                progDisc.finished = false;
-                progDisc.partial.clear();
-                progDisc.worker = std::thread([&progDisc, peers = std::move(peers)]() {
-                    auto finalList = availableDesktops(peers, [&](const std::vector<TailnetPeer>& partial) {
-                        std::lock_guard lk(progDisc.mu);
-                        progDisc.partial = partial;
-                        progDisc.cv.notify_all();
-                    });
-                    std::lock_guard lk(progDisc.mu);
-                    progDisc.partial = std::move(finalList);
-                    progDisc.running = false;
-                    progDisc.finished = true;
-                    progDisc.cv.notify_all();
-                });
-            }
-            if (prevWorker.joinable()) {
-                lock.unlock();
-                prevWorker.join();
-                lock.lock();
-            }
-            progDisc.cv.wait_for(lock, std::chrono::seconds(15), [&] {
-                return quitting.load() || !progDisc.running || progDisc.partial.size() > seen;
-            });
-            snapshot = progDisc.partial;
-            complete = !progDisc.running || quitting.load();
-        }
-        writePeers(snapshot, complete);
     });
     server.Post("/api/settings", [&](const Req& r,Res& res){
         if (!state.local(r) || test) return replyError(res, "Local settings required", 403);
@@ -476,6 +509,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
             bool hasSessions = false;
             if (++ticks % 5 == 0) {
                 std::vector<std::shared_ptr<Session>> expired;
+                bool shouldRestore = false;
                 {
                     std::lock_guard lock(mutex);
                     for (const auto& [k, active] : sessions) {
@@ -494,9 +528,17 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
                         auto now=Clock::now();
                         if (!idleSince) idleSince=now;
                         if (now-*idleSince >= std::chrono::seconds(3)) {
-                            restorePending=!restoreModes();
-                            idleSince=now;
+                            shouldRestore = true;
                         }
+                    }
+                }
+                if (shouldRestore) {
+                    std::lock_guard modeLock(state.displayModeMutex);
+                    std::lock_guard lock(mutex);
+                    if (restorePending && sessions.empty() &&
+                        idleSince && (Clock::now() - *idleSince >= std::chrono::seconds(3))) {
+                        restorePending = !restoreModes();
+                        idleSince = Clock::now();
                     }
                 }
                 // Release expired sessions outside `mutex`.
@@ -548,7 +590,7 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
                         targets.reserve(sessions.size());
                         for (const auto& [k, active] : sessions) targets.push_back(active.session);
                     }
-                    for (const auto& s : targets) s->sendMessage(*event);
+                    for (const auto& s : targets) s->sendBinary(*event);
                 }
             }
             if (ticks % 100 == 0) expireAuthFailures(state);
@@ -567,7 +609,8 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
     stopDirectServer();
     maintenance.request_stop();
     maintenance.join();
-    joinProgDisc();
+    directMdns.stop();
+    updaterMgr.setOnStateChanged(nullptr);
     sessions.clear();
     if (state.physicalModes) restoreModes();
     return true;

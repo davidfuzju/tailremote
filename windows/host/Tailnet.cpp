@@ -50,6 +50,10 @@ std::wstring resolveTailscaleExe() {
 }
 } // namespace
 
+bool isTailscaleInstalled() {
+    return !resolveTailscaleExe().empty();
+}
+
 std::wstring executableDirectory() {
     std::wstring path(32768, L'\0');
     auto n = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
@@ -68,7 +72,7 @@ bool tailscale(std::wstring args, std::string& output, std::string& err, Tailnet
     };
     auto exe = resolveTailscaleExe();
     if (exe.empty())
-        return fail(TailnetErrKind::Fatal, "Install Tailscale for Windows");
+        return fail(TailnetErrKind::Fatal, "Tailscale isn't installed.");
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     Handle reader, writer;
     if (!CreatePipe(&reader.h, &writer.h, &sa, 0))
@@ -83,7 +87,7 @@ bool tailscale(std::wstring args, std::string& output, std::string& err, Tailnet
     PROCESS_INFORMATION pi{};
     auto cmd = L"\"" + exe + L"\" " + args;
     if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
-        return fail(TailnetErrKind::Fatal, "Install Tailscale for Windows");
+        return fail(TailnetErrKind::Fatal, "Cannot start Tailscale");
     Handle proc{pi.hProcess}, thread{pi.hThread};
     CloseHandle(writer.h); writer.h = nullptr;
     auto end = GetTickCount64() + 8000;
@@ -108,20 +112,6 @@ bool tailscale(std::wstring args, std::string& output, std::string& err, Tailnet
     GetExitCodeProcess(proc.h, &status);
     if (status) return fail(TailnetErrKind::Transient, "Tailscale command failed");
     return true;
-}
-
-std::string TailnetPeer::activeNetworkPath() const {
-    auto trim = [](const std::string& s) -> std::string {
-        size_t a = s.find_first_not_of(" \t\r\n");
-        if (a == std::string::npos) return {};
-        size_t b = s.find_last_not_of(" \t\r\n");
-        return s.substr(a, b - a + 1);
-    };
-    if (!trim(curAddr).empty()) return "direct";
-    if (active) {
-        if (auto r = trim(relay); !r.empty()) return "relay:" + r;
-    }
-    return {};
 }
 
 TailnetResult readTailnet() {
@@ -175,10 +165,12 @@ TailnetResult readTailnet() {
         if (name.ends_with('.')) name.pop_back();
         TailnetPeer peer;
         peer.id = node.str("ID");
-        peer.name = node.str("HostName", name);
+        peer.hostName = node.str("HostName");
+        peer.name = resolvePeerDisplayName(peer.hostName, name);
         peer.dns = name;
         peer.os = node.str("OS");
         peer.curAddr = node.str("CurAddr");
+        peer.peerRelay = node.str("PeerRelay");
         peer.relay = node.str("Relay");
         peer.lastSeen = node.str("LastSeen");
         peer.online = node.boolean("Online", false);

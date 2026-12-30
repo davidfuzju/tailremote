@@ -7,6 +7,11 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 namespace tv {
 enum class TailnetErrKind { None, Transient, Fatal };
 enum class ServeRouteState {
@@ -125,9 +130,123 @@ inline std::wstring tailscaleCliFromServiceBinaryPath(std::wstring_view binaryPa
     out.append(L"tailscale.exe");
     return out;
 }
+
+// Matches Tailscale util/dnsname/dnsname.go (SanitizeHostname / SanitizeLabel):
+// https://github.com/tailscale/tailscale/blob/main/util/dnsname/dnsname.go
+inline std::string sanitizeTailscaleHostname(std::string_view hostname) {
+    auto trimSuffix = [&](std::string_view suffix) {
+        if (hostname.size() >= suffix.size() &&
+            hostname.substr(hostname.size() - suffix.size()) == suffix) {
+            hostname.remove_suffix(suffix.size());
+        }
+    };
+    trimSuffix(".local");
+    trimSuffix(".localdomain");
+    trimSuffix(".lan");
+
+    auto isAlnum = [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    };
+    auto isSeparator = [](unsigned char c) {
+        return c == ' ' || c == '.' || c == '@' || c == '_';
+    };
+    auto toLower = [](unsigned char c) -> char {
+        return static_cast<char>((c >= 'A' && c <= 'Z') ? (c + 32) : c);
+    };
+
+    size_t start = 0;
+    size_t end = hostname.size() > 63 ? 63 : hostname.size();
+    while (start < end && !isAlnum(static_cast<unsigned char>(hostname[start]))) ++start;
+    while (start < end && !isAlnum(static_cast<unsigned char>(hostname[end - 1]))) --end;
+    if (start >= end) return {};
+
+    std::string out;
+    out.reserve(end - start);
+    for (size_t i = start; i < end; ++i) {
+        const unsigned char c = static_cast<unsigned char>(hostname[i]);
+        const bool boundary = (i == start) || (i == end - 1);
+        if (!boundary && isSeparator(c)) {
+            out.push_back('-');
+        } else if (isAlnum(c) || c == '-') {
+            out.push_back(toLower(c));
+        }
+    }
+    return out;
+}
+
+inline std::string firstDNSLabel(std::string_view dnsName) {
+    while (!dnsName.empty() && (dnsName.front() == ' ' || dnsName.front() == '\t' ||
+                                dnsName.front() == '\r' || dnsName.front() == '\n')) {
+        dnsName.remove_prefix(1);
+    }
+    while (!dnsName.empty() && (dnsName.back() == ' ' || dnsName.back() == '\t' ||
+                                dnsName.back() == '\r' || dnsName.back() == '\n' ||
+                                dnsName.back() == '.')) {
+        dnsName.remove_suffix(1);
+    }
+    while (!dnsName.empty() && dnsName.front() == '.') {
+        dnsName.remove_prefix(1);
+    }
+    if (dnsName.empty()) return {};
+    const size_t dot = dnsName.find('.');
+    std::string_view label = (dot == std::string_view::npos) ? dnsName : dnsName.substr(0, dot);
+    std::string out;
+    out.reserve(label.size());
+    for (unsigned char c : label) {
+        out.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? (c + 32) : c));
+    }
+    return out;
+}
+
+inline bool isUsableDisplayName(std::string_view name) {
+    bool hasNonSpace = false;
+    for (unsigned char c : name) {
+        if (c < 0x20 || c == 0x7F) return false;
+        if (c != 0x20) hasNonSpace = true;
+    }
+    return hasNonSpace;
+}
+
+inline bool matchesSanitizedHostname(std::string_view dnsLabel, std::string_view sanitized) {
+    if (dnsLabel.empty() || sanitized.empty()) return false;
+    if (dnsLabel == sanitized) return true;
+    if (dnsLabel.size() <= sanitized.size() + 1) return false;
+    if (dnsLabel.substr(0, sanitized.size()) != sanitized) return false;
+    if (dnsLabel[sanitized.size()] != '-') return false;
+    for (size_t i = sanitized.size() + 1; i < dnsLabel.size(); ++i) {
+        if (dnsLabel[i] < '0' || dnsLabel[i] > '9') return false;
+    }
+    return true;
+}
+
+inline std::string resolvePeerDisplayName(
+    std::string_view hostName,
+    std::string_view dnsName,
+    std::string_view tailscaleHostName = {}) {
+    const std::string dnsLabel = firstDNSLabel(dnsName);
+    const std::string_view primary = isUsableDisplayName(hostName) ? hostName : std::string_view{};
+    const std::string_view fallbackHost = isUsableDisplayName(tailscaleHostName) ? tailscaleHostName : std::string_view{};
+    const std::string_view candidate = !primary.empty() ? primary : fallbackHost;
+
+    if (dnsLabel.empty()) {
+        return !candidate.empty() ? std::string(candidate) : std::string(dnsName);
+    }
+    if (!candidate.empty()) {
+        if (matchesSanitizedHostname(dnsLabel, sanitizeTailscaleHostname(candidate))) {
+            return std::string(candidate);
+        }
+        if (!fallbackHost.empty() && fallbackHost != candidate &&
+            matchesSanitizedHostname(dnsLabel, sanitizeTailscaleHostname(fallbackHost))) {
+            return std::string(candidate);
+        }
+    }
+    return dnsLabel;
+}
+
+bool isTailscaleInstalled();
 bool tailscale(std::wstring args, std::string& out, std::string& err, TailnetErrKind* kindOut = nullptr);
 struct TailnetPeer {
-    std::string id, name, dns, os, curAddr, relay, url, deviceType, lastSeen;
+    std::string id, deviceId, name, hostName, dns, os, curAddr, peerRelay, relay, url, deviceType, lastSeen;
     bool online = true;
     bool active = false;
     bool available = true;
@@ -136,13 +255,59 @@ struct TailnetPeer {
     std::string networkPath;
     std::vector<std::string> ips;
     std::vector<LanInterface> lan;
-    std::string activeNetworkPath() const;
+
+    static std::string trimPathField(const std::string& s) {
+        const size_t a = s.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return {};
+        const size_t b = s.find_last_not_of(" \t\r\n");
+        return s.substr(a, b - a + 1);
+    }
+
+    std::string networkPathValue() const {
+        if (!trimPathField(curAddr).empty()) return "direct";
+        if (!trimPathField(peerRelay).empty()) return "peer-relay";
+        if (auto r = trimPathField(relay); !r.empty()) return "relay:" + r;
+        return {};
+    }
+
+    std::string activeNetworkPath() const {
+        auto path = networkPathValue();
+        return (!active && path.rfind("relay:", 0) == 0) ? std::string{} : path;
+    }
 };
+inline std::vector<std::string> orderCandidateIps(const std::vector<std::string>& ips) {
+    std::vector<std::string> v4;
+    std::vector<std::string> v6;
+    auto pushUnique = [](std::vector<std::string>& dst, const std::string& ip) {
+        for (const auto& existing : dst) {
+            if (existing == ip) return;
+        }
+        dst.push_back(ip);
+    };
+    for (const auto& ip : ips) {
+        if (ip.empty()) continue;
+        if (ip.find(':') == std::string::npos) {
+            pushUnique(v4, ip);
+        } else {
+            pushUnique(v6, ip);
+        }
+    }
+    v4.insert(v4.end(), v6.begin(), v6.end());
+    return v4;
+}
+
 struct Tailnet {
     std::string authority, ip, error;
     std::vector<std::string> selfIps;
     std::vector<std::string> certDomains;
     std::vector<TailnetPeer> peers;
+
+    std::vector<std::string> candidateIps() const {
+        auto ordered = orderCandidateIps(selfIps);
+        if (!ordered.empty()) return ordered;
+        if (!ip.empty()) return {ip};
+        return {};
+    }
 };
 struct TailnetResult {
     Tailnet net;
@@ -151,9 +316,26 @@ struct TailnetResult {
     bool ok() const { return errKind == TailnetErrKind::None; }
 };
 TailnetResult readTailnet();
-std::vector<TailnetPeer> availableDesktops(
-    const std::vector<TailnetPeer>& peers,
-    std::function<void(const std::vector<TailnetPeer>&)> onPartial = nullptr);
+std::vector<TailnetPeer> availableDesktops(const std::vector<TailnetPeer>& peers);
+class PeerCache {
+public:
+    explicit PeerCache(std::chrono::milliseconds ttl = std::chrono::seconds(5));
+    ~PeerCache();
+    void setTtl(std::chrono::milliseconds ttl);
+    std::vector<TailnetPeer> get(const std::vector<TailnetPeer>& nodes, bool refresh = false);
+    std::vector<TailnetPeer> getFresh(const std::vector<TailnetPeer>& nodes);
+private:
+    std::vector<TailnetPeer> get(const std::vector<TailnetPeer>& nodes, bool refresh, bool wait);
+    void run();
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::chrono::milliseconds ttl_;
+    std::atomic_bool stopping_{false};
+    bool requested_ = false, ready_ = false;
+    std::chrono::steady_clock::time_point refreshed_{};
+    std::vector<TailnetPeer> nodes_, peers_;
+    std::thread worker_;
+};
 bool reverseActive(const std::string& dns, bool switchDirection);
 std::string deviceName();
 std::string deviceType();

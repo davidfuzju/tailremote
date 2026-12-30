@@ -29,6 +29,7 @@ typedef struct {
     bool viewing;
     bool incoming;
     bool is_relayed;
+    bool is_peer_relay;
     bool can_wake;
     bool is_desktop;
     int latency_ms; /* < 0 if unknown */
@@ -56,6 +57,8 @@ typedef struct {
     int active_sessions;
     int display_count;
     bool launch_at_login;
+    bool server_decorations;
+    int shadow_pad;
 
     /* Share tab & Direct Network (LAN / VPN) */
     tr_share_tab_t share_tab;
@@ -79,7 +82,7 @@ typedef struct {
     bool has_ai_cli;
     char ai_cli_name[32];
 
-    tr_panel_peer_t peers[TR_TS_MAX_PEERS];
+    tr_panel_peer_t peers[TR_DISCOVERY_MAX_PEERS];
     size_t peer_count;
     bool peers_scanning;
     char incoming_ips[16][64];
@@ -91,10 +94,12 @@ typedef struct {
 
     /* In-app update notification */
     bool update_available;
+    bool update_sheet_open;
     char update_latest[64];
     char update_notes[512];
     char update_release_url[320];
     char update_pkg_url[320];
+    char update_sha256[65];
 
     int64_t copied_until_ms;
     char toast_text[128];
@@ -103,8 +108,9 @@ typedef struct {
 
 int64_t tr_panel_monotonic_ms(void);
 void tr_panel_update_direct_url_and_qr(tr_panel_state_t *st);
+bool tr_panel_autostart_is_enabled(void);
 bool tr_panel_autostart_set_enabled(bool enable);
-void tr_panel_sync_peer_incoming_flags(tr_panel_state_t *st);
+bool tr_panel_sync_peer_incoming_flags(tr_panel_state_t *st);
 bool tr_panel_local_http_request(uint16_t port, const char *method, const char *path,
                                  const char *json_body, int timeout_ms,
                                  char *resp_buf, size_t resp_cap,
@@ -114,5 +120,6 @@ bool tr_panel_post_local_direct(uint16_t port, const char *json_body, tr_panel_s
                                 char *err_out, size_t err_cap);
 void tr_panel_init_state_defaults(tr_panel_state_t *st);
 void tr_panel_refresh_live_state(tr_panel_state_t *st, uint16_t host_port, bool fuzz_mode);
-void tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *src);
+bool tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *src);
 void tr_panel_populate_preview_state(tr_panel_state_t *st);
+void tr_panel_apply_preview_update_sheet(tr_panel_state_t *st, bool force_open);

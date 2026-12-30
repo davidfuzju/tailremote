@@ -4,30 +4,30 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include "Json.h"
+#include <string>
 
 namespace tv {
 namespace {
 constexpr uint8_t kControlLeftScan = 0x1Du;
-constexpr uint8_t kPauseSlot = 0x45u;
+constexpr uint8_t kPauseSlot = 0xFEu;
 constexpr uint8_t kHangulSlot = 0x7Fu;
 constexpr uint8_t kHanjaSlot = 0xFFu;
 constexpr double kMagnifyWheelScale = 600.0;
 
-void syncDesktop(bool force = false) {
+bool syncDesktop(bool force = false) {
     thread_local auto lastSync = std::chrono::steady_clock::time_point{};
     const auto now = std::chrono::steady_clock::now();
     if (!force && lastSync.time_since_epoch().count() != 0 &&
         now - lastSync < std::chrono::milliseconds(500)) {
-        return;
+        return false;
     }
     lastSync = now;
-    syncThreadInputDesktop();
+    return syncThreadInputDesktop();
 }
 
 // Encodes an IBM PC AT Set-1 physical scan code in 1 byte (0 = unmapped):
 // bits 0..6 = scan code (0x01..0x7E), bit 7 (0x80) = extended E0 prefix.
-// Reserved slots 0x45 (unused by NumLock, which is extended 0xC5), 0x7F, and 0xFF map to VK_PAUSE, VK_HANGUL, and VK_HANJA.
+// Reserved slots 0x7F, 0xFE, and 0xFF map to VK_HANGUL, VK_PAUSE, and VK_HANJA.
 uint8_t scanCode(std::string_view code) {
     if (code.size() == 4 && code.starts_with("Key") && code[3] >= 'A' && code[3] <= 'Z') {
         static constexpr uint8_t kLetterScans[26] = {
@@ -66,7 +66,7 @@ uint8_t scanCode(std::string_view code) {
         {"Semicolon", 0x27}, {"Quote", 0x28}, {"Backquote", 0x29}, {"ShiftLeft", 0x2A},
         {"Backslash", 0x2B}, {"IntlHash", 0x2B}, {"Comma", 0x33}, {"Period", 0x34},
         {"Slash", 0x35}, {"ShiftRight", 0x36}, {"NumpadMultiply", 0x37}, {"AltLeft", 0x38},
-        {"Space", 0x39}, {"CapsLock", 0x3A}, {"Pause", kPauseSlot}, {"ScrollLock", 0x46},
+        {"Space", 0x39}, {"CapsLock", 0x3A}, {"NumLock", 0x45}, {"Pause", kPauseSlot}, {"ScrollLock", 0x46},
         {"NumpadSubtract", 0x4A}, {"NumpadAdd", 0x4E}, {"NumpadDecimal", 0x53},
         {"IntlBackslash", 0x56}, {"NumpadEqual", 0x59}, {"KanaMode", 0x70}, {"IntlRo", 0x73},
         {"Convert", 0x79}, {"NonConvert", 0x7B}, {"IntlYen", 0x7D}, {"NumpadComma", 0x7E},
@@ -76,7 +76,7 @@ uint8_t scanCode(std::string_view code) {
         {"ControlRight", 0x9D}, {"AudioVolumeMute", 0xA0}, {"MediaPlayPause", 0xA2},
         {"MediaStop", 0xA4}, {"AudioVolumeDown", 0xAE}, {"AudioVolumeUp", 0xB0},
         {"NumpadDivide", 0xB5},
-        {"PrintScreen", 0xB7}, {"AltRight", 0xB8}, {"NumLock", 0xC5}, {"Home", 0xC7},
+        {"PrintScreen", 0xB7}, {"AltRight", 0xB8}, {"Home", 0xC7},
         {"ArrowUp", 0xC8}, {"PageUp", 0xC9}, {"ArrowLeft", 0xCB}, {"ArrowRight", 0xCD},
         {"End", 0xCF}, {"ArrowDown", 0xD0}, {"PageDown", 0xD1}, {"Insert", 0xD2},
         {"Delete", 0xD3}, {"MetaLeft", 0xDB}, {"MetaRight", 0xDC}, {"ContextMenu", 0xDD},
@@ -138,7 +138,9 @@ void Input::sendInputs(UINT count, INPUT* events) {
         return;
     }
     if (SendInput(count, events, sizeof(INPUT)) == 0) {
-        syncDesktop(true);
+        if (syncDesktop(true)) {
+            stylus_.notifyDesktopChanged();
+        }
         SendInput(count, events, sizeof(INPUT));
     }
 }
@@ -206,20 +208,20 @@ void Input::handleWheel(double dxRaw, double dyRaw) {
     if (dy) mouse(MOUSEEVENTF_WHEEL, 0, 0, static_cast<DWORD>(dy));
     if (dx) mouse(MOUSEEVENTF_HWHEEL, 0, 0, static_cast<DWORD>(dx));
 }
-void Input::handleMagnify(std::string_view phase, bool hasPos, double x, double y, double amount) {
-    if (phase == "end") {
+void Input::handleMagnify(uint8_t phase, bool hasPos, double x, double y, double amount) {
+    if (phase == 2) {
         releaseMagnifyCtrl();
         magnifyActive_ = false;
         magnifyAccum_ = 0.0;
         return;
     }
-    if (phase != "begin" && phase != "change") return;
+    if (phase != 0 && phase != 1) return;
     if (hasPos && std::isfinite(x) && std::isfinite(y)) {
         mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             normCoord(x, bounds_.left, bounds_.right, SM_XVIRTUALSCREEN, SM_CXVIRTUALSCREEN),
             normCoord(y, bounds_.top, bounds_.bottom, SM_YVIRTUALSCREEN, SM_CYVIRTUALSCREEN));
     }
-    if (phase == "begin") {
+    if (phase == 0) {
         magnifyAccum_ = 0.0;
     }
     magnifyActive_ = true;
@@ -233,12 +235,21 @@ void Input::handleMagnify(std::string_view phase, bool hasPos, double x, double 
         if (delta) mouse(MOUSEEVENTF_WHEEL, 0, 0, static_cast<DWORD>(delta));
     }
 }
+void Input::setBounds(RECT bounds) {
+    std::lock_guard lock(mutex_);
+    if (!EqualRect(&bounds_, &bounds)) {
+        stylus_.release();
+        bounds_ = bounds;
+    }
+}
 void Input::receiveBinary(const uint8_t* data, size_t len) {
     if (!data || len == 0) return;
     const uint8_t tag = data[0];
     std::lock_guard lock(mutex_);
     if (closed_) return;
-    if (!sink_) syncDesktop();
+    if (!sink_ && syncDesktop()) {
+        stylus_.notifyDesktopChanged();
+    }
     switch (tag) {
     case 0x01: { // mousemove: type(u8=1), mods(u8), x(u16), y(u16), seq(u32)
         if (len != 10) return;
@@ -250,6 +261,7 @@ void Input::receiveBinary(const uint8_t* data, size_t len) {
             lastPointerSeq_ = seq;
             hasPointerSeq_ = true;
         }
+        if (!stylus_.leaveHoverProximity()) return;
         mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             normCoord(static_cast<double>(xRaw) / 65535.0, bounds_.left, bounds_.right, SM_XVIRTUALSCREEN, SM_CXVIRTUALSCREEN),
             normCoord(static_cast<double>(yRaw) / 65535.0, bounds_.top, bounds_.bottom, SM_YVIRTUALSCREEN, SM_CYVIRTUALSCREEN));
@@ -269,6 +281,7 @@ void Input::receiveBinary(const uint8_t* data, size_t len) {
                 hasPointerSeq_ = true;
             }
         }
+        stylus_.leaveProximity();
         mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             normCoord(static_cast<double>(xRaw) / 65535.0, bounds_.left, bounds_.right, SM_XVIRTUALSCREEN, SM_CXVIRTUALSCREEN),
             normCoord(static_cast<double>(yRaw) / 65535.0, bounds_.top, bounds_.bottom, SM_YVIRTUALSCREEN, SM_CYVIRTUALSCREEN));
@@ -283,12 +296,14 @@ void Input::receiveBinary(const uint8_t* data, size_t len) {
         const float dxRaw = readLEFloat(data + 7);
         const float dyRaw = readLEFloat(data + 11);
         if (!std::isfinite(dxRaw) || !std::isfinite(dyRaw)) return;
+        stylus_.leaveProximity();
         if (flags & 0x02u) {
             mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 normCoord(static_cast<double>(xRaw) / 65535.0, bounds_.left, bounds_.right, SM_XVIRTUALSCREEN, SM_CXVIRTUALSCREEN),
                 normCoord(static_cast<double>(yRaw) / 65535.0, bounds_.top, bounds_.bottom, SM_YVIRTUALSCREEN, SM_CYVIRTUALSCREEN));
         }
-        handleWheel(static_cast<double>(dxRaw), static_cast<double>(dyRaw));
+        const double scale = (flags & 0x01u) ? static_cast<double>(WHEEL_DELTA) / 100.0 : 1.0;
+        handleWheel(static_cast<double>(dxRaw) * scale, static_cast<double>(dyRaw) * scale);
         break;
     }
     case 0x05:   // keydown: type(u8=5), mods(u8), repeat(u8), codeLen(u8), utf8(code)
@@ -300,69 +315,52 @@ void Input::receiveBinary(const uint8_t* data, size_t len) {
         handleKey(code, tag == 0x05);
         break;
     }
+    case 0x07: { // text: type(u8=7), byteLen(u16le), utf8(text)
+        if (len < 3) return;
+        const uint16_t byteLen = readLE16(data + 1);
+        if (byteLen == 0 || len < static_cast<size_t>(3u + byteLen)) return;
+        const char* textPtr = reinterpret_cast<const char*>(data + 3);
+        const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, textPtr, static_cast<int>(byteLen), nullptr, 0);
+        if (size <= 0) return;
+        std::wstring chars(static_cast<size_t>(size), L'\0');
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, textPtr, static_cast<int>(byteLen), chars.data(), size) <= 0) return;
+        for (wchar_t c : chars) {
+            INPUT pair[2]{};
+            for (auto& event : pair) {
+                event.type = INPUT_KEYBOARD;
+                event.ki.wScan = c;
+                event.ki.dwFlags = KEYEVENTF_UNICODE;
+            }
+            pair[1].ki.dwFlags |= KEYEVENTF_KEYUP;
+            sendInputs(2, pair);
+        }
+        break;
+    }
+    case 0x08: { // magnify: type(u8=8), phase(u8), flags(u8: bit0=hasPos), x(u16le), y(u16le), amount(f32le)
+        if (len != 11) return;
+        const uint8_t phase = data[1];
+        if (phase > 2) return;
+        const bool hasPos = (data[2] & 0x01u) != 0;
+        const uint16_t xRaw = readLE16(data + 3);
+        const uint16_t yRaw = readLE16(data + 5);
+        const float amount = readLEFloat(data + 7);
+        if (!std::isfinite(amount)) return;
+        stylus_.leaveProximity();
+        handleMagnify(phase, hasPos,
+            static_cast<double>(xRaw) / 65535.0,
+            static_cast<double>(yRaw) / 65535.0,
+            static_cast<double>(amount));
+        break;
+    }
+    case 0x09:
+        stylus_.handle(data, len, bounds_);
+        break;
     default:
         break;
     }
 }
-void Input::receive(std::string_view message) {
-    if (message.size() > 8192) return;
-    auto doc = JsonDoc::parse(message);
-    auto e = doc.root();
-    if (!e.isObject()) return;
-    std::lock_guard lock(mutex_);
-    if (closed_) return;
-    if (!sink_) syncDesktop();
-    auto type = e.str("type");
-    auto action = e.str("action");
-    if (type == "key") {
-        if (action == "down" || action == "up") {
-            handleKey(e.str("code"), action == "down");
-        }
-    } else if (type == "text") {
-        auto text = e.str("text");
-        int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), int(text.size()), nullptr, 0);
-        std::wstring chars(size, L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), chars.data(), size);
-        for (auto c : chars) {
-            INPUT pair[2]{};
-            for (auto& event : pair) { event.type = INPUT_KEYBOARD; event.ki.wScan = c; event.ki.dwFlags = KEYEVENTF_UNICODE; }
-            pair[1].ki.dwFlags |= KEYEVENTF_KEYUP;
-            sendInputs(2, pair);
-        }
-    } else if (type == "pointer" || type == "wheel") {
-        auto xv = e["x"], yv = e["y"];
-        if (!xv.isNum() || !yv.isNum()) return;
-        int64_t button = 0;
-        if (type == "pointer") {
-            if (action == "down" || action == "up") {
-                button = e.i64("button", 0);
-                if (button < 0 || button >= static_cast<int64_t>(kMouseButtonCount)) return;
-            }
-            const int64_t rawSeq = e.i64("seq", 0);
-            const uint32_t seq = rawSeq > 0 ? static_cast<uint32_t>(rawSeq) : 0;
-            if (seq != 0) {
-                if (action == "move" && hasPointerSeq_ && static_cast<int32_t>(seq - lastPointerSeq_) <= 0) return;
-                if (!hasPointerSeq_ || static_cast<int32_t>(seq - lastPointerSeq_) > 0) {
-                    lastPointerSeq_ = seq;
-                    hasPointerSeq_ = true;
-                }
-            }
-        }
-        mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-            normCoord(xv.num(), bounds_.left, bounds_.right, SM_XVIRTUALSCREEN, SM_CXVIRTUALSCREEN),
-            normCoord(yv.num(), bounds_.top, bounds_.bottom, SM_YVIRTUALSCREEN, SM_CYVIRTUALSCREEN));
-        if (type == "wheel") {
-            handleWheel(e.num("dx", 0.), e.num("dy", 0.));
-        } else if (action == "down" || action == "up") {
-            mouseButton(static_cast<uint8_t>(button), action == "down");
-        }
-    } else if (type == "magnify") {
-        auto xv = e["x"], yv = e["y"];
-        const bool hasPos = xv.isNum() && yv.isNum();
-        handleMagnify(e.str("phase"), hasPos, hasPos ? xv.num() : 0.0, hasPos ? yv.num() : 0.0, e.num("amount", 0.0));
-    }
-}
 void Input::releaseLocked() {
+    stylus_.release();
     for (unsigned w = 0; w < 4; ++w) {
         uint64_t bits = keys_[w];
         keys_[w] = 0;

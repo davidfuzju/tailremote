@@ -1,4 +1,5 @@
 #include "Desktop.h"
+#include "MediaClock.h"
 #include "CapturePolicy.h"
 #include "DesktopSync.h"
 #include "GraphicsCapture.h"
@@ -136,6 +137,7 @@ CaptureResult Desktop::captureSecureGdi(unsigned timeout, bool showCursor, std::
         setHrError(HRESULT_FROM_WIN32(winErr ? winErr : ERROR_GEN_FAILURE), "Acquire secure desktop DC", err);
         return CaptureResult::Error;
     }
+    captureTimeNs_ = mediaNowNs();
     const BOOL bltOk = BitBlt(dstDc, 0, 0, static_cast<int>(w), static_cast<int>(h),
                               srcDc, bounds_.left, bounds_.top, SRCCOPY);
     const DWORD bltErr = bltOk ? ERROR_SUCCESS : GetLastError();
@@ -209,9 +211,11 @@ bool Desktop::ensureSoftwareGdiSurface(UINT width, UINT height) {
     return true;
 }
 
-void Desktop::setSoftwareBridgeRecoveryPolicy(uint64_t probeDelayMs, uint32_t suppressedPid) {
+void Desktop::setSoftwareBridgeRecoveryPolicy(uint64_t probeDelayMs, uint32_t suppressedPid,
+                                              uint64_t suppressedUntilMs) {
     softwareBridgeProbeDelayMs_ = std::max<uint64_t>(kSoftwareBridgeProbeMs, probeDelayMs);
     suppressedBridgePid_ = suppressedPid;
+    suppressedBridgeUntilMs_ = suppressedPid != 0u ? suppressedUntilMs : 0u;
     if (softwareGdiFallback_ && softwareGdiRecoverable_) {
         nextBridgeRetryAt_ = GetTickCount64() + softwareBridgeProbeDelayMs_;
     }
@@ -235,6 +239,9 @@ bool Desktop::initSoftwareGdiFallback(std::string* err, bool recoverable) {
     rasterizer_.Reset();
     srvScratch_.Reset();
     srvScratchView_.Reset();
+    cachedSrcSrv_.Reset();
+    cachedSrcTex_.Reset();
+    cachedSrcFormat_ = DXGI_FORMAT_UNKNOWN;
     output_.Reset();
     processor_.Reset();
     formats_.Reset();
@@ -283,12 +290,13 @@ CaptureResult Desktop::captureSoftwareGdi(unsigned timeout, bool showCursor, std
     if (shouldProbeSoftwareBridgeRecovery(monitorCapture_, softwareGdiRecoverable_, bridgeUnsupported_,
                                           sync.attachedToInput && !sync.isSecure, now, nextBridgeRetryAt_)) {
         const uint32_t pid = WgcBridgeClient::probeServerPid();
-        if (pid != 0u && pid != suppressedBridgePid_) {
+        if (pid != 0u && !isSoftwareBridgePidSuppressed(pid, suppressedBridgePid_, now, suppressedBridgeUntilMs_)) {
             probedBridgePid_ = pid;
             return CaptureResult::Recreate;
         }
         if (pid == 0u) {
             suppressedBridgePid_ = 0;
+            suppressedBridgeUntilMs_ = 0;
             softwareBridgeProbeDelayMs_ = kSoftwareBridgeProbeMs;
         }
         nextBridgeRetryAt_ = now + softwareBridgeProbeDelayMs_;
@@ -313,6 +321,7 @@ CaptureResult Desktop::captureSoftwareGdi(unsigned timeout, bool showCursor, std
         setHrError(HRESULT_FROM_WIN32(winErr ? winErr : ERROR_GEN_FAILURE), "Acquire desktop DC", err);
         return CaptureResult::Error;
     }
+    captureTimeNs_ = mediaNowNs();
     const BOOL bltOk = BitBlt(memDc_, 0, 0, static_cast<int>(w), static_cast<int>(h),
                               srcDc, bounds_.left, bounds_.top, SRCCOPY);
     const DWORD bltErr = bltOk ? ERROR_SUCCESS : GetLastError();

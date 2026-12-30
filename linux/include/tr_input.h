@@ -36,10 +36,13 @@ typedef struct {
 } tr_drop_target_t;
 
 typedef struct tr_input tr_input_t;
+struct tr_portal_session;
 
 tr_input_t *tr_input_create(void);
 tr_input_t *tr_input_create_for_display(const char *display_id);
 void tr_input_set_output(tr_input_t *in, const char *display_id);
+void tr_input_set_portal_stream(tr_input_t *in, struct tr_portal_session *portal, uint32_t node);
+void tr_input_set_portal_session(tr_input_t *in, struct tr_portal_session *portal);
 void tr_input_destroy(tr_input_t *in);
 
 typedef enum {
@@ -55,10 +58,13 @@ void tr_input_mouse_wheel(tr_input_t *in, double dx, double dy);
 void tr_input_magnify(tr_input_t *in, tr_magnify_phase_t phase,
                       bool has_pos, double norm_x, double norm_y, double amount);
 void tr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods);
+void tr_input_text(tr_input_t *in, const char *utf8_text);
 void tr_input_release_all(tr_input_t *in);
 
 /* Keep Hyprland / hypridle awake while a viewer session is active. */
 void tr_input_set_idle_inhibit(tr_input_t *in, bool active);
+
+bool tr_clipboard_can_poll(void);
 
 /* Rich clipboard via ext-data-control-v1 / zwlr-data-control-v1.
  * On success, *data_out is heap-allocated and NUL-terminated at (*data_out)[*len_out]; caller frees *data_out. */

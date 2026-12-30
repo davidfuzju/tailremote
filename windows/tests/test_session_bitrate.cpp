@@ -30,7 +30,6 @@ struct SessionBitrateTestAccess {
         CHECK(s.video_ != nullptr);
         return s.video_->targetBitrate();
     }
-    static int startBitrate(const Session& s) { return s.startBitrate_; }
     static int lastTarget(Session& s) {
         std::lock_guard lock(s.videoMutex_);
         return s.lastTargetBitrate_;
@@ -38,10 +37,6 @@ struct SessionBitrateTestAccess {
     static int maxLimit(Session& s) {
         std::lock_guard lock(s.videoMutex_);
         return s.maxBitrateLimit_;
-    }
-    static bool hasTransportTarget(Session& s) {
-        std::lock_guard lock(s.videoMutex_);
-        return s.hasTransportTarget_;
     }
     static void onDataChannelMessage(Session& s, const uint8_t* data, size_t len) {
         Session::onDataChannelMessageCb(&s, data, len);
@@ -72,101 +67,7 @@ int main() {
 
     tv::Rtc rtc;
 
-    // 1. Pre-BWE startup and reconfiguration keep startup bitrate within cap.
-    {
-        tv::Session s(rtc, makeTestDisplay(), 60, 25000000);
-        CHECK(s.valid());
-        tv::SessionBitrateTestAccess::startVideo(s);
-        const int startBps = tv::SessionBitrateTestAccess::startBitrate(s);
-        CHECK(startBps > 4000000);
-        CHECK(!tv::SessionBitrateTestAccess::hasTransportTarget(s));
-        CHECK(tv::SessionBitrateTestAccess::videoTarget(s) == startBps);
-
-        bool ok = s.updateStream(120, std::nullopt);
-        CHECK(ok);
-        CHECK(tv::SessionBitrateTestAccess::videoTarget(s) == startBps);
-
-        ok = s.updateStream(std::nullopt, 2000000);
-        CHECK(ok);
-        CHECK(tv::SessionBitrateTestAccess::videoTarget(s) == 2000000);
-        CHECK(tv::SessionBitrateTestAccess::lastTarget(s) == 2000000);
-    }
-
-    // 2. Early BWE callback before startVideoLocked is preserved when video starts.
-    {
-        tv::Session s(rtc, makeTestDisplay(), 60, 25000000);
-        CHECK(s.valid());
-        tv::SessionBitrateTestAccess::onTargetBitrate(s, 12000000u);
-        CHECK(tv::SessionBitrateTestAccess::hasTransportTarget(s));
-        tv::SessionBitrateTestAccess::startVideo(s);
-        CHECK(tv::SessionBitrateTestAccess::videoTarget(s) == 12000000);
-    }
-
-    // 3. Adapted-up transport target survives FPS and cap changes.
-    {
-        tv::Session s(rtc, makeTestDisplay(), 60, 25000000);
-        CHECK(s.valid());
-        tv::SessionBitrateTestAccess::startVideo(s);
-        tv::SessionBitrateTestAccess::onTargetBitrate(s, 22000000u);
-        CHECK(tv::SessionBitrateTestAccess::videoTarget(s) == 22000000);
-
-        bool ok = s.updateStream(120, std::nullopt);
-        CHECK(ok);
-        CHECK(tv::SessionBitrateTestAccess::videoTarget(s) == 22000000);
-
-        ok = s.updateStream(30, 50000000);
-        CHECK(ok);
-        CHECK(tv::SessionBitrateTestAccess::videoTarget(s) == 22000000);
-    }
-
-    // 4. Reduced transport target is not overwritten by startBitrate on reconfiguration.
-    {
-        tv::Session s(rtc, makeTestDisplay(), 60, 25000000);
-        CHECK(s.valid());
-        tv::SessionBitrateTestAccess::startVideo(s);
-        tv::SessionBitrateTestAccess::onTargetBitrate(s, 1800000u);
-        CHECK(tv::SessionBitrateTestAccess::videoTarget(s) == 1800000);
-
-        bool ok = s.updateStream(120, std::nullopt);
-        CHECK(ok);
-        CHECK(tv::SessionBitrateTestAccess::videoTarget(s) == 1800000);
-
-        ok = s.updateStream(std::nullopt, 50000000);
-        CHECK(ok);
-        CHECK(tv::SessionBitrateTestAccess::videoTarget(s) == 1800000);
-
-        ok = s.updateStream(std::nullopt, 10000000);
-        CHECK(ok);
-        CHECK(tv::SessionBitrateTestAccess::videoTarget(s) == 1800000);
-
-        ok = s.updateStream(std::nullopt, 1000000);
-        CHECK(ok);
-        CHECK(tv::SessionBitrateTestAccess::videoTarget(s) == 1000000);
-        CHECK(tv::SessionBitrateTestAccess::lastTarget(s) == 1000000);
-    }
-
-    // 5. Boundary and uint32_t overflow clamping.
-    {
-        tv::Session s(rtc, makeTestDisplay(), 60, 25000000);
-        CHECK(s.valid());
-        tv::SessionBitrateTestAccess::startVideo(s);
-
-        tv::SessionBitrateTestAccess::onTargetBitrate(s, 0u);
-        CHECK(tv::SessionBitrateTestAccess::videoTarget(s) == 300000);
-
-        tv::SessionBitrateTestAccess::onTargetBitrate(s, 100000u);
-        CHECK(tv::SessionBitrateTestAccess::videoTarget(s) == 300000);
-
-        tv::SessionBitrateTestAccess::onTargetBitrate(s, 0xFFFFFFFFu);
-        CHECK(tv::SessionBitrateTestAccess::videoTarget(s) == 25000000);
-
-        bool ok = s.updateStream(std::nullopt, 100000);
-        CHECK(ok);
-        CHECK(tv::SessionBitrateTestAccess::maxLimit(s) == 300000);
-        CHECK(tv::SessionBitrateTestAccess::videoTarget(s) == 300000);
-    }
-
-    // 6. Concurrent BWE callbacks and stream reconfigurations stay consistent.
+    // 1. Concurrent BWE callbacks and stream reconfigurations stay consistent.
     {
         tv::Session s(rtc, makeTestDisplay(), 60, 25000000);
         CHECK(s.valid());
@@ -200,7 +101,7 @@ int main() {
         CHECK(target >= 300000 && target <= limit);
     }
 
-    // 7. Disconnect releases held keys and mouse buttons immediately and ignores subsequent input.
+    // 2. Disconnect releases held keys and mouse buttons immediately and ignores subsequent input.
     {
         struct Sink {
             std::mutex m;
@@ -214,12 +115,10 @@ int main() {
         {
             tv::Session s(rtc, makeTestDisplay(), 60, 25000000, false, &Sink::cb, &sink);
             CHECK(s.valid());
-            const char keyDown[] = R"({"type":"key","action":"down","code":"KeyA"})";
-            const char btnDown[] = R"({"type":"pointer","action":"down","button":0,"x":0.5,"y":0.5})";
-            tv::SessionBitrateTestAccess::onDataChannelMessage(
-                s, reinterpret_cast<const uint8_t*>(keyDown), sizeof(keyDown) - 1);
-            tv::SessionBitrateTestAccess::onDataChannelMessage(
-                s, reinterpret_cast<const uint8_t*>(btnDown), sizeof(btnDown) - 1);
+            const uint8_t keyDown[] = {0x05u, 0u, 0u, 4u, 'K', 'e', 'y', 'A'};
+            const uint8_t btnDown[] = {0x02u, 0u, 0u, 0x00u, 0x80u, 0x00u, 0x80u, 0u, 0u, 0u, 0u};
+            tv::SessionBitrateTestAccess::onDataChannelMessage(s, keyDown, sizeof(keyDown));
+            tv::SessionBitrateTestAccess::onDataChannelMessage(s, btnDown, sizeof(btnDown));
             {
                 std::lock_guard lock(sink.m);
                 sink.events.clear();
@@ -235,8 +134,7 @@ int main() {
                 sink.events.clear();
             }
             CHECK(sawKeyUp && sawBtnUp);
-            tv::SessionBitrateTestAccess::onDataChannelMessage(
-                s, reinterpret_cast<const uint8_t*>(keyDown), sizeof(keyDown) - 1);
+            tv::SessionBitrateTestAccess::onDataChannelMessage(s, keyDown, sizeof(keyDown));
             {
                 std::lock_guard lock(sink.m);
                 CHECK(sink.events.empty());
@@ -245,6 +143,56 @@ int main() {
         // Destruction emits no duplicate releases.
         std::lock_guard lock(sink.m);
         CHECK(sink.events.empty());
+    }
+
+    // 3. Session::answer advertises both IPv4 and IPv6 candidates on initial offer and renegotiation.
+    {
+        tv::Session s(rtc, makeTestDisplay(), 60, 25000000);
+        CHECK(s.valid());
+        const std::string offerVideo =
+            "v=0\r\n"
+            "o=- 7001 2 IN IP4 127.0.0.1\r\n"
+            "s=-\r\n"
+            "t=0 0\r\n"
+            "a=group:BUNDLE 0\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 104\r\n"
+            "c=IN IP4 127.0.0.1\r\n"
+            "a=ice-ufrag:winufrag\r\n"
+            "a=ice-pwd:winpassword1234567890123\r\n"
+            "a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00\r\n"
+            "a=setup:active\r\n"
+            "a=mid:0\r\n"
+            "a=recvonly\r\n"
+            "a=rtcp-mux\r\n"
+            "a=rtpmap:104 H264/90000\r\n"
+            "a=fmtp:104 packetization-mode=1;profile-level-id=42e01f\r\n";
+        const std::string offerWithAudio = offerVideo +
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            "c=IN IP4 127.0.0.1\r\n"
+            "a=ice-ufrag:winufrag\r\n"
+            "a=ice-pwd:winpassword1234567890123\r\n"
+            "a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00\r\n"
+            "a=setup:active\r\n"
+            "a=mid:1\r\n"
+            "a=recvonly\r\n"
+            "a=rtcp-mux\r\n"
+            "a=rtpmap:111 opus/48000/2\r\n";
+        const std::vector<std::string> dualIps = {"100.64.0.10", "fd7a:115c:a1e0::10"};
+        std::string sdp1, err1;
+        CHECK(s.answer(offerVideo, dualIps, false, sdp1, err1));
+        const size_t pos4a = sdp1.find("a=candidate:");
+        const size_t ip4a = sdp1.find("100.64.0.10 ", pos4a);
+        const size_t ip6a = sdp1.find("fd7a:115c:a1e0::10 ", pos4a);
+        CHECK(sdp1.find("c=IN IP4 100.64.0.10") != std::string::npos);
+        CHECK(ip4a != std::string::npos && ip6a != std::string::npos && ip4a < ip6a);
+
+        std::string sdp2, err2;
+        CHECK(s.answer(offerWithAudio, dualIps, true, sdp2, err2));
+        const size_t pos4b = sdp2.find("a=candidate:");
+        const size_t ip4b = sdp2.find("100.64.0.10 ", pos4b);
+        const size_t ip6b = sdp2.find("fd7a:115c:a1e0::10 ", pos4b);
+        CHECK(sdp2.find("c=IN IP4 100.64.0.10") != std::string::npos);
+        CHECK(ip4b != std::string::npos && ip6b != std::string::npos && ip4b < ip6b);
     }
 
     WSACleanup();

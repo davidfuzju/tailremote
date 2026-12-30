@@ -202,37 +202,81 @@ static bool rect_contains(tr_rect_t r, double x, double y) {
     return x >= r.x && x <= (r.x + r.w) && y >= r.y && y <= (r.y + r.h);
 }
 
-void tr_panel_compute_layout(int w, int h, const tr_panel_state_t *st, tr_layout_t *l) {
+int tr_panel_compute_shadow_pad(bool compositor_sized, bool server_decorations, bool is_omarchy_hypr) {
+    if (compositor_sized || server_decorations || is_omarchy_hypr) return 0;
+    return TR_SHADOW_PAD;
+}
+
+void tr_panel_preferred_size(const tr_panel_state_t *st, int *out_w, int *out_h) {
+    int w = TR_PANEL_DEFAULT_W;
+    int share_h = TR_QR_SIZE + 2 * TR_CARD_PAD;
+    if (st && st->share_tab == TR_TAB_DIRECT) {
+        share_h = st->direct_enabled ? (67 + TR_CARD_PAD + TR_QR_SIZE + TR_CARD_PAD) : 72;
+    } else if (st && tr_panel_tailscale_action(st) == TR_HIT_GET_TAILSCALE) {
+        share_h = 72;
+    }
+    int peers_y = 80 + share_h + 18 + 24;
+    int peers_h = 72;
+    if (st && st->peer_count > 0) {
+        size_t rows = st->peer_count;
+        if (rows > 16) rows = 16;
+        peers_h = (int)rows * TR_PEER_ROW_H + 2 * TR_PEERS_PAD_Y;
+    }
+    int h = peers_y + peers_h + 14 + TR_FOOTER_H;
+    if (h < TR_PANEL_MIN_H) h = TR_PANEL_MIN_H;
+    if (h > TR_PANEL_MAX_H) h = TR_PANEL_MAX_H;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+}
+
+void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_state_t *st, tr_layout_t *l) {
     memset(l, 0, sizeof(*l));
     l->width = w;
     l->height = h;
 
+    double content_w = (w > TR_PANEL_MAX_W) ? (double)TR_PANEL_MAX_W : (double)w;
+    double content_h = (h > TR_PANEL_MAX_H) ? (double)TR_PANEL_MAX_H : (double)h;
+    double ox = floor(((double)w - content_w) * 0.5);
+    double oy = floor(((double)h - content_h) * 0.5);
+    if (ox < 0.0) ox = 0.0;
+    if (oy < 0.0) oy = 0.0;
+    l->content_x = ox;
+    l->content_y = oy;
+    l->content_w = content_w;
+    l->content_h = content_h;
+
     double m = (double)TR_OUTER_MARGIN;
-    double cw = (double)w - 2.0 * m;
+    double cw = content_w - 2.0 * m;
 
     /* 1. Fixed Header (46px): Left status pill | Center segmented tabs | Right close button */
-    l->header = (tr_rect_t){ 0.0, 0.0, (double)w, (double)TR_HEADER_H };
+    l->header = (tr_rect_t){ ox, oy, content_w, (double)TR_HEADER_H };
     double seg_w = 184.0;
     double seg_h = 26.0;
-    double seg_x = floor(((double)w - seg_w) * 0.5);
-    double seg_y = 10.0;
+    double seg_x = ox + floor((content_w - seg_w) * 0.5);
+    double seg_y = oy + 10.0;
     l->seg_track = (tr_rect_t){ seg_x, seg_y, seg_w, seg_h };
     l->tab_tailscale = (tr_rect_t){ seg_x + 2.0, seg_y + 2.0, 89.0, seg_h - 4.0 };
     l->tab_direct = (tr_rect_t){ seg_x + 93.0, seg_y + 2.0, 89.0, seg_h - 4.0 };
 
-    l->close_btn = (tr_rect_t){ (double)w - m - 26.0, 10.0, 26.0, 26.0 };
+    if (st && st->server_decorations) {
+        l->close_btn = (tr_rect_t){ 0.0, 0.0, 0.0, 0.0 };
+    } else {
+        l->close_btn = (tr_rect_t){ ox + content_w - m - 26.0, oy + 10.0, 26.0, 26.0 };
+    }
 
     /* 2. Share Section */
-    l->share_title_y = 54.0;
-    double share_y = 80.0;
+    l->share_title_y = oy + 54.0;
+    double share_y = oy + 80.0;
     double pad = (double)TR_CARD_PAD;
     double qr_sz = (double)TR_QR_SIZE;
     double share_h = qr_sz + 2.0 * pad; /* 120px: exact 16px top/bottom/right around 88px QR */
     if (st && st->share_tab == TR_TAB_DIRECT) {
         /* Divider at y + 66.5 (bottom 67.0); QR zone below has exact 16px top/bottom/right around 88px QR */
         share_h = st->direct_enabled ? (67.0 + pad + qr_sz + pad) : 72.0;
+    } else if (st && tr_panel_tailscale_action(st) == TR_HIT_GET_TAILSCALE) {
+        share_h = 72.0;
     }
-    l->share_card = (tr_rect_t){ m, share_y, cw, share_h };
+    l->share_card = (tr_rect_t){ ox + m, share_y, cw, share_h };
 
     /* Tailscale Share Card controls */
     l->qr_badge = (tr_rect_t){
@@ -240,13 +284,49 @@ void tr_panel_compute_layout(int w, int h, const tr_panel_state_t *st, tr_layout
         l->share_card.y + pad,
         qr_sz, qr_sz
     };
-    bool ts_ready = st && st->url[0] && !st->network_error[0];
     double ai_btn_w = (st && st->has_ai_cli) ? 122.0 : 158.0;
-    l->copy_btn = (tr_rect_t){
-        l->share_card.x + pad,
-        l->share_card.y + 70.0,
-        ts_ready ? 122.0 : ai_btn_w, 34.0
-    };
+    tr_hit_kind_t ts_action = st ? tr_panel_tailscale_action(st) : TR_HIT_COPY_BTN;
+    if (ts_action == TR_HIT_GET_TAILSCALE) {
+        const tr_text_style_t f_hint = {
+            "Inter, Sans", 12.0, TR_PANGO_WEIGHT_NORMAL, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END
+        };
+        double text_x = l->share_card.x + pad + 52.0;
+        double text_w = (l->share_card.x + l->share_card.w - pad) - text_x;
+        double prefix_w = 132.0, prefix_h = 15.0;
+        double gap = 4.0;
+        double link_w = 74.0, link_h = 15.0;
+        if (g && g->image_surface_create && g->create) {
+            cairo_surface_t *surf = g->image_surface_create(TR_CAIRO_FORMAT_ARGB32, 1, 1);
+            if (surf) {
+                cairo_t *cr = g->create(surf);
+                if (cr) {
+                    double prefix_sp_w = 0.0, prefix_sp_h = 0.0;
+                    tr_panel_measure_text(g, cr, "Tailscale isn't installed.", &f_hint, text_w, &prefix_w, &prefix_h);
+                    tr_panel_measure_text(g, cr, "Tailscale isn't installed. ", &f_hint, text_w, &prefix_sp_w, &prefix_sp_h);
+                    gap = (prefix_sp_w > prefix_w + 1.0) ? (prefix_sp_w - prefix_w) : 4.0;
+                    double link_max_w = text_w - prefix_w - gap;
+                    if (link_max_w < 40.0) link_max_w = 40.0;
+                    tr_panel_measure_text(g, cr, "Get Tailscale", &f_hint, link_max_w, &link_w, &link_h);
+                    g->destroy(cr);
+                }
+                g->surface_destroy(surf);
+            }
+        }
+        l->ts_link_prefix_w = prefix_w;
+        l->ts_link_text_h = link_h;
+        l->copy_btn = (tr_rect_t){
+            text_x + prefix_w + gap,
+            l->share_card.y + 37.0,
+            link_w + 2.0,
+            18.0
+        };
+    } else {
+        l->copy_btn = (tr_rect_t){
+            l->share_card.x + pad,
+            l->share_card.y + 70.0,
+            (ts_action == TR_HIT_AI_FIX) ? ai_btn_w : 122.0, 34.0
+        };
+    }
 
     /* Direct Network (LAN / VPN) Share Card controls */
     l->direct_toggle = (tr_rect_t){
@@ -285,25 +365,28 @@ void tr_panel_compute_layout(int w, int h, const tr_panel_state_t *st, tr_layout
     };
 
     /* 3. Footer Bar (bottom 44px) */
-    l->footer = (tr_rect_t){ 0.0, (double)h - (double)TR_FOOTER_H, (double)w, (double)TR_FOOTER_H };
+    l->footer = (tr_rect_t){ ox, oy + content_h - (double)TR_FOOTER_H, content_w, (double)TR_FOOTER_H };
 
     /* 4. My Devices Section */
     l->peers_title_y = l->share_card.y + l->share_card.h + 18.0;
     double peers_y = l->peers_title_y + 24.0;
-    double peers_h = l->footer.y - 14.0 - peers_y;
-    if (peers_h < 72.0) peers_h = 72.0;
-    l->peers_card = (tr_rect_t){ m, peers_y, cw, peers_h };
+    l->body_viewport = (tr_rect_t){ ox, oy + TR_HEADER_H, content_w,
+                                       l->footer.y - oy - TR_HEADER_H };
+    double peers_h = st && st->peer_count
+        ? (double)st->peer_count * TR_PEER_ROW_H + 2.0 * TR_PEERS_PAD_Y : 72.0;
+
+    l->peers_card = (tr_rect_t){ ox + m, peers_y, cw, peers_h };
 
     /* 5. Footer controls: Left version or update pill | Right Launch at Login checkbox */
     bool has_update = (st && st->update_available && st->update_latest[0]);
     l->footer_version = (tr_rect_t){
-        has_update ? m : (m - 6.0),
+        ox + (has_update ? m : (m - 6.0)),
         l->footer.y + ((double)TR_FOOTER_H - 24.0) * 0.5,
-        has_update ? 132.0 : 88.0, 24.0
+        88.0, 24.0
     };
     double login_w = 114.0;
     l->launch_login_hit = (tr_rect_t){
-        (double)w - m - login_w,
+        ox + content_w - m - login_w,
         l->footer.y + ((double)TR_FOOTER_H - 24.0) * 0.5,
         login_w, 24.0
     };
@@ -312,6 +395,25 @@ void tr_panel_compute_layout(int w, int h, const tr_panel_state_t *st, tr_layout
         l->footer.y + ((double)TR_FOOTER_H - 15.0) * 0.5,
         15.0, 15.0
     };
+
+    if (st && st->update_sheet_open) {
+        double sw = content_w - 48.0;
+        if (sw > 344.0) sw = 344.0;
+        if (sw < 280.0) sw = 280.0;
+        double sh = 244.0;
+        if (sh > content_h - 64.0) sh = content_h - 64.0;
+        double sx = floor(ox + (content_w - sw) * 0.5);
+        double sy = floor(oy + (content_h - sh) * 0.5);
+        l->update_sheet_card = (tr_rect_t){ sx, sy, sw, sh };
+
+        double pad_s = 18.0;
+        double btn_h = 32.0;
+        double now_w = 122.0;
+        double later_w = 84.0;
+        double btn_y = sy + sh - pad_s - btn_h;
+        l->update_sheet_now_btn = (tr_rect_t){ sx + sw - pad_s - now_w, btn_y, now_w, btn_h };
+        l->update_sheet_later_btn = (tr_rect_t){ l->update_sheet_now_btn.x - 10.0 - later_w, btn_y, later_w, btn_h };
+    }
 }
 
 tr_rect_t tr_panel_peer_row_rect(const tr_layout_t *l, size_t idx, double scroll_y) {
@@ -344,17 +446,48 @@ tr_rect_t tr_panel_peer_name_hit_rect(const tr_rect_t *row, const tr_rect_t *btn
     return r;
 }
 
-double tr_panel_max_peers_scroll(const tr_layout_t *l, size_t peer_count) {
-    double content_h = (double)peer_count * (double)TR_PEER_ROW_H + 2.0 * (double)TR_PEERS_PAD_Y;
-    double avail_h = l->peers_card.h;
-    return (content_h > avail_h) ? (content_h - avail_h) : 0.0;
+double tr_panel_max_content_scroll(const tr_layout_t *l) {
+    double bottom = l->peers_card.y + l->peers_card.h + 14.0;
+    double overflow = bottom - (l->body_viewport.y + l->body_viewport.h);
+    return overflow > 0.0 ? overflow : 0.0;
+}
+
+bool tr_panel_scrollbar(const tr_layout_t *l, double scroll_y, tr_rect_t *track, tr_rect_t *thumb) {
+    double max_sc = tr_panel_max_content_scroll(l);
+    if (max_sc <= 0.0) return false;
+    *track = (tr_rect_t){ l->body_viewport.x + l->body_viewport.w - 8.0,
+                         l->body_viewport.y + 6.0, 3.5, l->body_viewport.h - 12.0 };
+    double h = fmax(24.0, track->h * l->body_viewport.h / (l->body_viewport.h + max_sc));
+    *thumb = (tr_rect_t){ track->x, track->y + (scroll_y / max_sc) * (track->h - h), track->w, h };
+    return true;
 }
 
 tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
                            double scroll_y, double x, double y) {
     tr_hit_t h = { TR_HIT_NONE, -1 };
 
-    if (rect_contains(l->close_btn, x, y)) {
+    if (x < 0.0 || y < 0.0 || x > (double)l->width || y > (double)l->height) {
+        return h;
+    }
+
+    if (st->update_sheet_open) {
+        if (rect_contains(l->update_sheet_now_btn, x, y)) {
+            h.kind = TR_HIT_UPDATE_SHEET_NOW;
+            return h;
+        }
+        if (rect_contains(l->update_sheet_later_btn, x, y)) {
+            h.kind = TR_HIT_UPDATE_SHEET_LATER;
+            return h;
+        }
+        if (rect_contains(l->update_sheet_card, x, y)) {
+            h.kind = TR_HIT_UPDATE_SHEET_CARD;
+            return h;
+        }
+        h.kind = TR_HIT_UPDATE_SHEET_BACKDROP;
+        return h;
+    }
+
+    if (!st->server_decorations && l->close_btn.w > 0.0 && rect_contains(l->close_btn, x, y)) {
         h.kind = TR_HIT_CLOSE_BTN;
         return h;
     }
@@ -371,10 +504,23 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
         return h;
     }
 
+    if (rect_contains(l->footer_version, x, y)) {
+        h.kind = (st->update_available && st->update_latest[0])
+                     ? TR_HIT_FOOTER_UPDATE
+                     : TR_HIT_FOOTER_VERSION;
+        return h;
+    }
+    if (rect_contains(l->launch_login_hit, x, y)) {
+        h.kind = TR_HIT_LAUNCH_LOGIN;
+        return h;
+    }
+
+    if (!rect_contains(l->body_viewport, x, y) || y >= l->footer.y) return h;
+    y += scroll_y;
+
     if (st->share_tab == TR_TAB_TAILSCALE) {
-        bool ts_ready = (st->url[0] != '\0' && st->network_error[0] == '\0');
         if (rect_contains(l->copy_btn, x, y)) {
-            h.kind = ts_ready ? TR_HIT_COPY_BTN : TR_HIT_AI_FIX;
+            h.kind = tr_panel_tailscale_action(st);
             return h;
         }
         if (st->qr_valid && rect_contains(l->qr_badge, x, y)) {
@@ -411,22 +557,11 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
         }
     }
 
-    if (rect_contains(l->footer_version, x, y)) {
-        h.kind = (st->update_available && st->update_latest[0])
-                     ? TR_HIT_FOOTER_UPDATE
-                     : TR_HIT_FOOTER_VERSION;
-        return h;
-    }
-    if (rect_contains(l->launch_login_hit, x, y)) {
-        h.kind = TR_HIT_LAUNCH_LOGIN;
-        return h;
-    }
-
     if (rect_contains(l->peers_card, x, y) &&
         y >= l->peers_card.y + (double)TR_PEERS_PAD_Y &&
         y <= l->peers_card.y + l->peers_card.h - (double)TR_PEERS_PAD_Y) {
         for (size_t i = 0; i < st->peer_count; ++i) {
-            tr_rect_t row = tr_panel_peer_row_rect(l, i, scroll_y);
+            tr_rect_t row = tr_panel_peer_row_rect(l, i, 0.0);
             if (rect_contains(row, x, y)) {
                 bool has_action = st->peers[i].online || st->peers[i].can_wake;
                 tr_rect_t btn = tr_panel_peer_action_btn_rect(&row);
@@ -450,4 +585,53 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
         }
     }
     return h;
+}
+
+tr_hit_kind_t tr_panel_tailscale_action(const tr_panel_state_t *st) {
+    if (strcmp(st->network_error, "tailscale CLI not found") == 0) return TR_HIT_GET_TAILSCALE;
+    if (st->url[0] && !st->network_error[0]) return TR_HIT_COPY_BTN;
+    return TR_HIT_AI_FIX;
+}
+
+bool tr_panel_focus_target(const tr_layout_t *l, const tr_panel_state_t *st, int index,
+                           tr_hit_t *hit, tr_rect_t *rect, bool *body) {
+#define TARGET(kind_, rect_, body_, peer_) do { \
+    if (index-- == 0) { *hit = (tr_hit_t){ kind_, peer_ }; \
+        *rect = (rect_); *body = (body_); return true; } \
+} while (0)
+    if (st->update_sheet_open) {
+        TARGET(TR_HIT_UPDATE_SHEET_NOW, l->update_sheet_now_btn, false, -1);
+        TARGET(TR_HIT_UPDATE_SHEET_LATER, l->update_sheet_later_btn, false, -1);
+        return false;
+    }
+    TARGET(TR_HIT_TAB_TAILSCALE, l->tab_tailscale, false, -1);
+    TARGET(TR_HIT_TAB_DIRECT, l->tab_direct, false, -1);
+    if (st->share_tab == TR_TAB_TAILSCALE) {
+        TARGET(tr_panel_tailscale_action(st), l->copy_btn, true, -1);
+        if (st->qr_valid) TARGET(TR_HIT_QR_BADGE, l->qr_badge, true, -1);
+    } else {
+        TARGET(TR_HIT_DIRECT_TOGGLE, l->direct_toggle, true, -1);
+        TARGET(TR_HIT_DIRECT_PORT, l->direct_port_pill, true, -1);
+        if (st->direct_enabled) {
+            if (st->direct_addr_count > 1) TARGET(TR_HIT_DIRECT_ADDR, l->direct_addr, true, -1);
+            bool ready = st->direct_url[0] && !st->direct_error[0];
+            TARGET(ready ? TR_HIT_DIRECT_COPY : TR_HIT_AI_FIX, l->direct_copy, true, -1);
+            TARGET(TR_HIT_DIRECT_ROTATE, l->direct_rotate, true, -1);
+            if (st->direct_qr_valid) TARGET(TR_HIT_DIRECT_QR, l->direct_qr, true, -1);
+        }
+    }
+    for (size_t i = 0; i < st->peer_count; ++i) {
+        tr_rect_t row = tr_panel_peer_row_rect(l, i, 0.0);
+        tr_rect_t btn = tr_panel_peer_action_btn_rect(&row);
+        if (st->peers[i].url[0])
+            TARGET(TR_HIT_PEER_NAME, tr_panel_peer_name_hit_rect(&row, &btn), true, (int)i);
+        if (st->peers[i].online || st->peers[i].can_wake)
+            TARGET(TR_HIT_PEER_ACTION, btn, true, (int)i);
+    }
+    TARGET(st->update_available && st->update_latest[0] ? TR_HIT_FOOTER_UPDATE : TR_HIT_FOOTER_VERSION,
+           l->footer_version, false, -1);
+    TARGET(TR_HIT_LAUNCH_LOGIN, l->launch_login_hit, false, -1);
+    if (l->close_btn.w > 0.0) TARGET(TR_HIT_CLOSE_BTN, l->close_btn, false, -1);
+#undef TARGET
+    return false;
 }

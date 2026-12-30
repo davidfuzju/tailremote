@@ -6,17 +6,21 @@
 #include "updater/Updater.h"
 #include "TailHTTP.h"
 #include "SmallContainers.h"
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace tv::host_detail {
 using Req = http::Request;
 using Res = http::Response;
-struct Active { std::string owner, hostIP, clientId; bool direct = false; std::shared_ptr<Session> session; };
+struct Active { std::string owner, clientId; std::vector<std::string> hostIPs; bool direct = false; std::shared_ptr<Session> session; };
 using SessionMap = tv::FlatMap<std::string, Active>;
 struct AuthFailures {
     tv::FlatMap<std::string, std::vector<std::chrono::steady_clock::time_point>> byPeer;
@@ -32,7 +36,9 @@ struct HostState {
     std::string localKey;
     std::wstring web;
     std::mutex mutex;
+    std::mutex displayModeMutex;
     Tailnet net;
+    PeerCache peerCache;
     DirectConfig directCfg;
     std::string directError;
     std::string lastSessionError;
@@ -47,10 +53,28 @@ struct HostState {
     bool restorePending = false;
     std::optional<std::chrono::steady_clock::time_point> idleSince;
     std::function<bool(const Req&)> local;
+    std::function<bool(int, int)> tailscaleProxyVerifier;
     std::function<std::vector<Display>()> available;
 
     explicit HostState(std::wstring transferDir = {}) : transfer(std::move(transferDir)) {}
 };
+struct PeerNetworkInfo {
+    std::string peerId;
+    std::string networkPath;
+};
+inline PeerNetworkInfo lookupPeerNetworkInfo(const std::vector<TailnetPeer>& peers, std::string_view owner) {
+    PeerNetworkInfo out;
+    for (const auto& peer : peers) {
+        for (const auto& ip : peer.ips) {
+            if (ip == owner) {
+                out.peerId = peer.id;
+                out.networkPath = peer.networkPathValue();
+                return out;
+            }
+        }
+    }
+    return out;
+}
 inline void recordSessionDiagLocked(HostState& state, const SessionDiag& d) {
     if (!d.error.empty()) {
         state.lastSessionError = d.error;
@@ -74,4 +98,5 @@ void registerDirectAuth(http::Server& srv, HostState& state);
 void expireAuthFailures(HostState& state);
 void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state);
 void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state);
+void registerPeersRoute(http::Server& server, HostState& state, std::function<void()> onLocalRequest = {});
 } // namespace tv::host_detail

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct {
     int parts[4];
@@ -199,15 +200,142 @@ bool tr_update_is_safe_url(const char *url) {
     return true;
 }
 
+static bool normalize_sha256_hex(const char *raw, char out[65]) {
+    if (!raw || !out) return false;
+    size_t len = strlen(raw);
+    if (len != 64) return false;
+    for (size_t i = 0; i < 64; ++i) {
+        unsigned char c = (unsigned char)raw[i];
+        if (!isxdigit(c)) return false;
+        out[i] = (char)tolower(c);
+    }
+    out[64] = '\0';
+    return true;
+}
+
 static bool is_trusted_pkg_url(const char *url) {
     if (!tr_update_is_safe_url(url)) return false;
     return strncmp(url, "https://github.com/LewisOrton/tailremote/releases/download/", 59) == 0 ||
            strncmp(url, "https://dl.tailremote.com/releases/", 35) == 0;
 }
 
-bool tr_update_parse_manifest(const char *json, size_t json_len,
-                              const char *current_version,
-                              tr_update_info_t *out) {
+static bool is_deb_platform(const char *platform_key) {
+    return platform_key &&
+           (strcmp(platform_key, "linux-deb-amd64") == 0 ||
+            strcmp(platform_key, "linux-deb-arm64") == 0);
+}
+
+static bool is_arch_platform(const char *platform_key) {
+    return platform_key && strcmp(platform_key, "linux-arch-x86_64") == 0;
+}
+
+static bool is_supported_platform(const char *platform_key) {
+    return is_deb_platform(platform_key) || is_arch_platform(platform_key);
+}
+
+const char *tr_update_platform_key_at(const char *root_dir) {
+    const char *prefix = (root_dir && root_dir[0]) ? root_dir : "";
+    char dpkg_path[512];
+    char pacman_path[512];
+    int dn = snprintf(dpkg_path, sizeof(dpkg_path), "%s/var/lib/dpkg/status", prefix);
+    int pn = snprintf(pacman_path, sizeof(pacman_path), "%s/var/lib/pacman/local", prefix);
+    if (dn <= 0 || (size_t)dn >= sizeof(dpkg_path) ||
+        pn <= 0 || (size_t)pn >= sizeof(pacman_path)) {
+        return NULL;
+    }
+
+    bool has_dpkg = (access(dpkg_path, R_OK) == 0);
+    bool has_pacman = (access(pacman_path, F_OK) == 0);
+    if (has_dpkg && !has_pacman) {
+#if defined(__aarch64__) || defined(__arm64__)
+        return "linux-deb-arm64";
+#elif defined(__x86_64__) || defined(__amd64__)
+        return "linux-deb-amd64";
+#else
+        return NULL;
+#endif
+    }
+    if (has_pacman) {
+#if defined(__x86_64__) || defined(__amd64__)
+        return "linux-arch-x86_64";
+#else
+        return NULL;
+#endif
+    }
+    return NULL;
+}
+
+const char *tr_update_platform_key(void) {
+    return tr_update_platform_key_at(NULL);
+}
+
+static bool has_lang(const char *norm, const char *code) {
+    size_t n = strlen(code);
+    return strncmp(norm, code, n) == 0 && (norm[n] == '\0' || norm[n] == '-');
+}
+
+static bool has_subtag(const char *norm, const char *tag) {
+    size_t n = strlen(tag);
+    const char *p = norm;
+    while ((p = strchr(p, '-')) != NULL) {
+        p++;
+        if (strncmp(p, tag, n) == 0 && (p[n] == '\0' || p[n] == '-')) return true;
+    }
+    return false;
+}
+
+static const char *detect_notes_locale(void) {
+    static const char *const k_vars[] = { "LC_ALL", "LC_MESSAGES", "LANG" };
+    for (size_t i = 0; i < sizeof(k_vars) / sizeof(k_vars[0]); ++i) {
+        const char *raw = getenv(k_vars[i]);
+        if (!raw || !raw[0]) continue;
+
+        char norm[32];
+        size_t len = 0;
+        for (const char *p = raw; *p && *p != '.' && *p != '@' && len + 1 < sizeof(norm); ++p) {
+            unsigned char c = (unsigned char)*p;
+            norm[len++] = (c == '_') ? '-' : (char)tolower(c);
+        }
+        norm[len] = '\0';
+        if (len == 0 || strcmp(norm, "c") == 0 || strcmp(norm, "posix") == 0) continue;
+
+        if (has_lang(norm, "zh")) {
+            if (has_subtag(norm, "tw") || has_subtag(norm, "hk") ||
+                has_subtag(norm, "mo") || has_subtag(norm, "hant")) {
+                return "zh-Hant";
+            }
+            return "zh-Hans";
+        }
+        if (has_lang(norm, "ja")) return "ja";
+        if (has_lang(norm, "ko")) return "ko";
+        if (has_lang(norm, "de")) return "de";
+        if (has_lang(norm, "fr")) return "fr";
+        if (has_lang(norm, "es")) return "es";
+        if (has_lang(norm, "pt")) return "pt";
+        return "en";
+    }
+    return "en";
+}
+
+static const char *select_localized_notes(const tr_jv_t *root) {
+    const tr_jv_t *i18n = tr_jv_get(root, "notesI18n");
+    if (tr_jv_is_obj(i18n)) {
+        const char *locale = detect_notes_locale();
+        const char *localized = tr_jv_str(tr_jv_get(i18n, locale), NULL);
+        if (localized && localized[0]) return localized;
+        if (strcmp(locale, "en") != 0) {
+            const char *en = tr_jv_str(tr_jv_get(i18n, "en"), NULL);
+            if (en && en[0]) return en;
+        }
+    }
+    const char *notes = tr_jv_str(tr_jv_get(root, "notes"), NULL);
+    return (notes && notes[0]) ? notes : NULL;
+}
+
+bool tr_update_parse_manifest_for_platform(const char *json, size_t json_len,
+                                           const char *current_version,
+                                           const char *platform_key,
+                                           tr_update_info_t *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (current_version && current_version[0]) {
@@ -222,8 +350,8 @@ bool tr_update_parse_manifest(const char *json, size_t json_len,
     }
 
     const tr_jv_t *platforms = tr_jv_get(root, "platforms");
-    const tr_jv_t *linux_plat = tr_jv_is_obj(platforms)
-                                    ? tr_jv_get(platforms, "linux-arch-x86_64")
+    const tr_jv_t *linux_plat = (tr_jv_is_obj(platforms) && is_supported_platform(platform_key))
+                                    ? tr_jv_get(platforms, platform_key)
                                     : NULL;
 
     const char *raw_ver = NULL;
@@ -246,8 +374,8 @@ bool tr_update_parse_manifest(const char *json, size_t json_len,
     snprintf(out->latest, sizeof(out->latest), "%s", norm_ver);
     out->available = current_version && tr_update_semver_is_newer(norm_ver, current_version);
 
-    const char *notes = tr_jv_str(tr_jv_get(root, "notes"), NULL);
-    if (notes && notes[0]) {
+    const char *notes = select_localized_notes(root);
+    if (notes) {
         snprintf(out->notes, sizeof(out->notes), "%s", notes);
     }
 
@@ -271,16 +399,32 @@ bool tr_update_parse_manifest(const char *json, size_t json_len,
         if (pkg && tr_update_is_safe_url(pkg)) {
             snprintf(out->pkg_url, sizeof(out->pkg_url), "%s", pkg);
         }
+        const char *sha = tr_jv_str(tr_jv_get(linux_plat, "sha256"), NULL);
+        if (sha) {
+            (void)normalize_sha256_hex(sha, out->sha256);
+        }
     }
 
     tr_json_free(root);
     return true;
 }
 
-bool tr_update_format_command(const char *latest_version, const char *pkg_url,
-                              char *out, size_t cap) {
+bool tr_update_parse_manifest(const char *json, size_t json_len,
+                              const char *current_version,
+                              tr_update_info_t *out) {
+    return tr_update_parse_manifest_for_platform(json, json_len, current_version,
+                                                 tr_update_platform_key(), out);
+}
+
+bool tr_update_format_command_for_platform(const char *latest_version, const char *pkg_url,
+                                           const char *sha256, const char *platform_key,
+                                           char *out, size_t cap) {
     if (!out || cap == 0) return false;
     out[0] = '\0';
+
+    if (!is_supported_platform(platform_key)) {
+        return false;
+    }
 
     tr_semver_t parsed;
     char norm_ver[64];
@@ -288,19 +432,61 @@ bool tr_update_format_command(const char *latest_version, const char *pkg_url,
         return false;
     }
 
+    const char *plat = platform_key;
+    bool is_deb = is_deb_platform(plat);
+
     char url_buf[320];
     if (pkg_url && is_trusted_pkg_url(pkg_url)) {
         snprintf(url_buf, sizeof(url_buf), "%s", pkg_url);
+    } else if (is_deb) {
+        const char *deb_arch = strcmp(plat, "linux-deb-arm64") == 0 ? "arm64" : "amd64";
+        snprintf(url_buf, sizeof(url_buf),
+                 "https://github.com/LewisOrton/tailremote/releases/download/v%s/tailremote_%s_%s.deb",
+                 norm_ver, norm_ver, deb_arch);
     } else {
         snprintf(url_buf, sizeof(url_buf),
                  "https://github.com/LewisOrton/tailremote/releases/download/v%s/tailremote-%s-1-x86_64.pkg.tar.zst",
                  norm_ver, norm_ver);
     }
 
-    int n = snprintf(out, cap,
-                     "sudo pacman -U '%s' && systemctl --user restart tailremote-host.service",
-                     url_buf);
+    char sha_norm[65];
+    char sha_clause[144] = { 0 };
+    if (sha256 && normalize_sha256_hex(sha256, sha_norm)) {
+        snprintf(sha_clause, sizeof(sha_clause),
+                 "printf '%%s  %%s\\n' '%s' \"$f\" | sha256sum -c - && ",
+                 sha_norm);
+    }
+
+    int n = 0;
+    if (is_deb) {
+        const char *deb_arch = strcmp(plat, "linux-deb-arm64") == 0 ? "arm64" : "amd64";
+        n = snprintf(out, cap,
+                     "d=$(mktemp -d) && (trap 'rm -rf \"$d\"' EXIT; "
+                     "f=\"$d/tailremote-%s-%s.deb\"; curl -fsSL -o \"$f\" '%s' && "
+                     "%ssudo apt-get install -y \"$f\" && "
+                     "systemctl --user daemon-reload && "
+                     "(! systemctl --user is-enabled --quiet tailremote-host.service || "
+                     "systemctl --user reenable tailremote-host.service) && "
+                     "systemctl --user restart tailremote-host.service)",
+                     norm_ver, deb_arch, url_buf, sha_clause);
+    } else {
+        n = snprintf(out, cap,
+                     "d=$(mktemp -d) && (trap 'rm -rf \"$d\"' EXIT; "
+                     "f=\"$d/tailremote-%s-1-x86_64.pkg.tar.zst\"; curl -fsSL -o \"$f\" '%s' && "
+                     "%ssudo pacman -U \"$f\" && "
+                     "systemctl --user daemon-reload && "
+                     "(! systemctl --user is-enabled --quiet tailremote-host.service || "
+                     "systemctl --user reenable tailremote-host.service) && "
+                     "systemctl --user restart tailremote-host.service)",
+                     norm_ver, url_buf, sha_clause);
+    }
     return n > 0 && (size_t)n < cap;
+}
+
+bool tr_update_format_command(const char *latest_version, const char *pkg_url,
+                              const char *sha256, char *out, size_t cap) {
+    return tr_update_format_command_for_platform(latest_version, pkg_url, sha256,
+                                                 tr_update_platform_key(), out, cap);
 }
 
 bool tr_update_build_terminal_argv(const char *term, const char *cmd, const char *script,
@@ -341,12 +527,14 @@ bool tr_update_build_terminal_argv(const char *term, const char *cmd, const char
     return true;
 }
 
-bool tr_update_launch_terminal(const char *latest_version, const char *pkg_url) {
-    char cmd[512];
-    if (!tr_update_format_command(latest_version, pkg_url, cmd, sizeof(cmd))) {
+bool tr_update_launch_terminal_for_platform(const char *latest_version, const char *pkg_url,
+                                            const char *sha256, const char *platform_key) {
+    char cmd[1024];
+    if (!tr_update_format_command_for_platform(latest_version, pkg_url, sha256, platform_key,
+                                               cmd, sizeof(cmd))) {
         return false;
     }
-    char script[640];
+    char script[1152];
     int sn = snprintf(script, sizeof(script),
                       "%s || { echo ''; read -rp 'Press Enter to close...'; }",
                       cmd);
@@ -375,6 +563,12 @@ bool tr_update_launch_terminal(const char *latest_version, const char *pkg_url) 
         }
     }
     return false;
+}
+
+bool tr_update_launch_terminal(const char *latest_version, const char *pkg_url,
+                               const char *sha256) {
+    return tr_update_launch_terminal_for_platform(latest_version, pkg_url, sha256,
+                                                  tr_update_platform_key());
 }
 
 bool tr_update_fetch(const char *current_version, const atomic_bool *stop_flag,
@@ -419,4 +613,15 @@ bool tr_update_fetch(const char *current_version, const atomic_bool *stop_flag,
     bool ok = tr_update_parse_manifest(body, body_len, current_version, out);
     free(body);
     return ok;
+}
+
+bool tr_update_refresh_if_stale(const char *current_version, const atomic_bool *stop_flag,
+                                 tr_update_info_t *cached, uint64_t *last_checked_ms,
+                                 uint64_t now_ms, uint64_t min_interval_ms) {
+    if (*last_checked_ms && now_ms - *last_checked_ms < min_interval_ms) return true;
+    *last_checked_ms = now_ms;
+    tr_update_info_t latest;
+    if (!tr_update_fetch(current_version, stop_flag, &latest)) return false;
+    *cached = latest;
+    return true;
 }

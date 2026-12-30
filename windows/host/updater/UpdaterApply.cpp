@@ -135,8 +135,8 @@ void waitForPid(DWORD pid, DWORD timeoutMs) {
 
 void waitForTargetDirProcesses(const std::wstring& targetDir, DWORD timeoutMs) {
     const DWORD selfPid = GetCurrentProcessId();
-    const DWORD deadline = GetTickCount() + timeoutMs;
-    while (GetTickCount() < deadline) {
+    const ULONGLONG start = GetTickCount64();
+    while (GetTickCount64() - start < timeoutMs) {
         bool anyRunning = false;
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap != INVALID_HANDLE_VALUE) {
@@ -203,7 +203,7 @@ void startTailRemoteService() {
     CloseServiceHandle(scm);
 }
 
-bool copyDirectoryWithRetry(const std::wstring& src, const std::wstring& dst) {
+bool copyDirectoryWithRetry(const std::wstring& src, const std::wstring& dst, bool hardenForService) {
     if (fs::isPathOrAncestorReparsePoint(src) || fs::hasReparsePointInTree(src) ||
         fs::isPathOrAncestorReparsePoint(dst)) {
         return false;
@@ -220,7 +220,14 @@ bool copyDirectoryWithRetry(const std::wstring& src, const std::wstring& dst) {
             return false;
         }
         if (entry.isDirectory()) {
-            fs::createDirectories(target);
+            if (!fs::createDirectories(target)) {
+                allOk = false;
+                return false;
+            }
+            if (hardenForService && !fs::applyProtectedInstallSecurity(target, true)) {
+                allOk = false;
+                return false;
+            }
             return true;
         }
         fs::createDirectories(fs::parentPath(target));
@@ -233,6 +240,10 @@ bool copyDirectoryWithRetry(const std::wstring& src, const std::wstring& dst) {
             Sleep(300);
         }
         if (!copied) {
+            allOk = false;
+            return false;
+        }
+        if (hardenForService && !fs::applyProtectedInstallSecurity(target, false)) {
             allOk = false;
             return false;
         }
@@ -620,7 +631,15 @@ int runApplyUpdate(const std::vector<std::wstring>& args) {
     waitForTargetDirProcesses(targetDir, 15000);
 
     bool serviceWasRunning = stopTailRemoteServiceIfRunning();
-    bool ok = copyDirectoryWithRetry(sourceDir, targetDir);
+    const bool hardenForService =
+        fs::isCurrentProcessElevated() && fs::isTrustedServiceDirectory(targetDir);
+    bool ok = true;
+    if (hardenForService) {
+        ok = fs::applyProtectedInstallSecurity(targetDir, true);
+    }
+    if (ok) {
+        ok = copyDirectoryWithRetry(sourceDir, targetDir, hardenForService);
+    }
     if (ok) ensureFirewallRules(fs::join(targetDir, L"TailRemote.exe"));
 
     if (serviceWasRunning) {
