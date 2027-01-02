@@ -115,7 +115,10 @@ let userJS = \"\"\"
     }});
     await host.setLocalDescription(await host.createAnswer());
     await gathered;
-    return new Response(JSON.stringify({{ sessionID: 'wk-jbt', sdp: host.localDescription.sdp }}), {{
+    // Both peers live in this WebView. Avoid depending on multicast DNS
+    // resolution of WebKit's randomized local host candidates.
+    const sdp = host.localDescription.sdp.replace(/[a-fA-F0-9-]+[.]local/g, '127.0.0.1');
+    return new Response(JSON.stringify({{ sessionID: 'wk-jbt', sdp }}), {{
       status: 200,
       headers: {{ 'Content-Type': 'application/json' }},
     }});
