@@ -23,6 +23,7 @@ typedef struct tailrtc_config_s {
     void (*on_target_bitrate)(void *user_data, uint32_t bitrate_bps);
     void (*on_datachannel_open)(void *user_data, const char *label);
     void (*on_datachannel_message)(void *user_data, const uint8_t *data, size_t len);
+    void (*on_datachannel_drain)(void *user_data);
     uint32_t max_bitrate_bps;
     uint32_t min_bitrate_bps;
     uint16_t mtu;
@@ -36,6 +37,7 @@ typedef struct tailrtc_video_frame_s {
     int is_avcc; /* 1 = 4-byte BE length-prefixed (AVCC/HVCC), 0 = Annex B */
     uint32_t rtp_timestamp_90khz;
     int is_keyframe;
+    int is_refinement;
     const uint8_t *vps;
     size_t vps_len;
     const uint8_t *sps;
@@ -87,6 +89,12 @@ typedef struct tailrtc_stats_s {
  * fingerprint, and initializes pre-allocated 1500-byte packet slabs.
  */
 tailrtc_t *tailrtc_create(const tailrtc_config_t *config);
+
+/*
+ * Signals the background I/O thread to stop without blocking or freeing resources.
+ * Safe to call from any thread or with NULL.
+ */
+void tailrtc_close(tailrtc_t *rtc);
 
 /*
  * Stops the background I/O thread, closes the socket, and frees all resources.

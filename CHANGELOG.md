@@ -3,6 +3,40 @@
 All notable changes to TailRemote are documented in this file.
 Each release section is the single source of truth for GitHub Release notes (extracted via `python3 scripts/extract-changelog.py <version>`).
 
+## v2.6.2 (2027-01-02)
+
+A cross-platform update with faster connection startup on Windows and macOS, fixes for macOS screenshot dragging, 60 Hz capture pacing, AMD/NVIDIA encoding, Linux PipeWire/VA-API streaming, and Android soft keyboards, along with other quality-of-life improvements.
+
+### Highlights
+- **Faster connection startup on Windows and macOS**: Skipped unnecessary reverse-control probes for mobile Tailnet viewers, moved Windows audio loopback startup out of session negotiation, and overlapped macOS HEVC capability checks with connection setup.
+
+### Fixes
+- **macOS screenshot and drag selection**: Populated pointer movement deltas on synthetic mouse drag events so `Cmd+Shift+4`, `Cmd+Shift+5`, and apps that track drag deltas respond smoothly.
+- **macOS 60 Hz capture pacing**: Adjusted the minimum screen capture interval to eliminate frame-rate overshoot and pacing jitter on 60 Hz displays.
+- **macOS Caps Lock input switching**: Fixed Caps Lock taps switching between Latin and non-Latin input sources when enabled in macOS settings (#446).
+- **macOS Tailscale CLI checks**: Checked VPN connection state before invoking the Tailscale CLI to avoid hangs and reconnect delays (#430).
+- **Windows NVIDIA hardware encoding**: Added an activation fallback for NVIDIA H.264 and HEVC hardware encoders on affected driver setups (#35).
+- **Windows AMD idle bandwidth**: Reduced Windows AMD video bitrate on quiet desktops (#445).
+- **Linux VA-API portrait HEVC**: Applied orientation-aware VA-API HEVC dimension limits and codec levels so portrait displays above 2160 px encode reliably (#474).
+- **Linux PipeWire portal startup**: Synchronized the PipeWire core before connecting portal capture streams to prevent startup stalls (#473).
+- **Linux PipeWire frame pacing**: Paced PipeWire frame delivery at the negotiated viewer frame rate.
+- **Android soft keyboard deletion**: Fixed suffix selection deletion when editing composed text on Android soft keyboards (#475).
+- **Localized README formatting**: Fixed broken bold Markdown rendering in the Korean and Chinese READMEs (#472).
+
+## v2.6.1 (2026-12-31)
+
+A focused macOS update that fixes Apple M1 TailVision video startup, sharpens static text on Apple Silicon, and adds connected stream diagnostics.
+
+### Highlights
+- **Apple M1 TailVision fix**: Worked around an Apple M1 hardware encoder bug so M1 Macs keep the full TailVision experience without disabling it (#455, #459).
+- **Automatic standard HEVC fallback**: Automatically falls back to standard HEVC encoding if VideoToolbox quality probing or setup ever stalls (#455).
+- **Sharper static text and keyframes**: Fixed blurry text on static screens after scrolling stops or keyframe refreshes on macOS HEVC (#464, #465).
+- **Higher default macOS bitrate cap**: Raised the default macOS stream bitrate cap from 25 Mbps to 50 Mbps to match Windows and Linux (#457).
+- **Connected Copy for AI diagnostics**: Added one-click Copy for AI under Stream Settings > Advanced while connected, including resolution, codec, bitrate, and TailVision telemetry.
+
+### Fixes
+- **Display resolution codec-level reconnect**: Automatically reconnects viewers when raising Host Resolution exceeds the negotiated codec level (#461).
+
 ## v2.6.0 (2026-12-31)
 
 In 2.6, the sharpest image gets sharper. I introduce **TailVision**, a built-from-scratch image quality engine that keeps image crisp and scrolling smooth with less bandwidth and even lower latency on NVIDIA GPUs, even on weak connections. [Behind the scenes: how TailVision works](https://lewiso.com/writing/tailvision-for-human-eyes)

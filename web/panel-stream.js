@@ -57,6 +57,7 @@ export function renderStreamPanel({
   setDataSaver,
   refreshHud,
   subscribeRtcStats,
+  copyQuality,
   getLatestRtcStats,
   closePanel,
 }) {
@@ -93,6 +94,10 @@ export function renderStreamPanel({
       refreshHud();
     },
   );
+  if (canSwapCtrlCmd(getHost()?.platform, touchViewer)) {
+    segmentedField(content, t('panel.swapCtrlCmd'), [['off', t('panel.off')], ['on', t('panel.on')]],
+      getSwapCtrlCmd?.() ? 'on' : 'off', (v) => setSwapCtrlCmd?.(v === 'on'));
+  }
   if (getHost()?.platform === 'windows') {
     const cadBtn = el('button', t('panel.sendCad'), 'panelActionBtn');
     cadBtn.type = 'button';
@@ -105,10 +110,6 @@ export function renderStreamPanel({
   const details = el('details');
   const summary = el('summary', t('panel.advanced'));
   details.append(summary);
-  if (canSwapCtrlCmd(getHost()?.platform, touchViewer)) {
-    segmentedField(details, t('panel.swapCtrlCmd'), [['off', t('panel.off')], ['on', t('panel.on')]],
-      getSwapCtrlCmd?.() ? 'on' : 'off', (v) => setSwapCtrlCmd?.(v === 'on'));
-  }
   const readings = el('dl', null, 'readings');
   function reading(label) {
     const value = el('dd', 'Waiting for media…');
@@ -144,7 +145,20 @@ export function renderStreamPanel({
   };
   relayFixRow.append(relayFixBtn);
   readings.append(relayFixRow);
-  details.append(readings);
+  const qualityCopy = el('button', t('ai.copy'), 'panelActionBtn');
+  qualityCopy.type = 'button';
+  let qualityCopyTimer;
+  qualityCopy.onclick = async () => {
+    const session = getCurrent();
+    if (session?.pc.connectionState !== 'connected') return;
+    const ok = await copyQuality(session);
+    if (ok && qualityCopy.isConnected) {
+      qualityCopy.textContent = t('ai.copied');
+      clearTimeout(qualityCopyTimer);
+      qualityCopyTimer = setTimeout(() => { qualityCopy.textContent = t('ai.copy'); }, 2000);
+    }
+  };
+  details.append(readings, qualityCopy);
   content.append(details);
 
   const join = (...values) => values.filter(Boolean).join(' · ');
@@ -266,6 +280,7 @@ export function renderStreamPanel({
     dispose() {
       stopStats?.();
       stopStats = null;
+      clearTimeout(qualityCopyTimer);
       clearTimeout(relayCopyTimer);
       relayCopyTimer = null;
     },

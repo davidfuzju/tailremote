@@ -1,6 +1,7 @@
 #include "HostInternal.h"
 #include "DisplayModes.h"
 #include "input/Stylus.h"
+#include "input/Touch.h"
 #include "media/DesktopSync.h"
 #include "Service.h"
 #include "VirtualDisplay.h"
@@ -293,7 +294,8 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
                .set("url", netAuthority.empty() ? std::string() : "https://" + netAuthority)
                .set("screenRecording", !outputs.empty())
                .set("accessibility", true)
-               .set("stylus", stylusSupported());
+               .set("stylus", stylusSupported())
+               .set("nativeTouch", touchSupported());
         if (tailVisionEnabled()) payload.set("supportsQualityMode", true);
         auto codecs = payload.addArr("codecs");
         if (rtc.hevcSupported()) codecs.push("H265");
@@ -331,6 +333,21 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 .set("height", d.height)
                 .set("fps", d.fps)
                 .set("framesEncoded", d.framesEncoded);
+            item.set("displayId", d.displayId);
+            for (const auto& output : outputs) {
+                if (output.id != d.displayId) continue;
+                item.set("sourceWidth", int(output.bounds.right - output.bounds.left))
+                    .set("sourceHeight", int(output.bounds.bottom - output.bounds.top));
+                break;
+            }
+            if (!d.codec.empty()) item.set("codec", d.codec);
+            if (!d.codecParameters.empty()) item.set("codecParameters", d.codecParameters);
+            if (d.encoderBitrateBps > 0) item.set("encoderBitrateBps", d.encoderBitrateBps);
+            if (d.targetBitrateBps > 0) item.set("targetBitrateBps", d.targetBitrateBps);
+            if (!d.encoder.empty()) {
+                item.set("tailVisionMode", d.dataSaver ? "bitrate" : "passthrough");
+                if (!tailVisionEnabled()) item.set("fallbackReason", "disabled");
+            }
             if (tailVisionEnabled()) item.set("dataSaver", d.dataSaver);
             if (!d.encoder.empty()) item.set("encoder", d.encoder);
             if (!d.capture.empty()) item.set("capture", d.capture);
@@ -572,6 +589,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         }
         if (!ok) return replyError(res, "This monitor does not support that resolution at a compatible refresh rate.", 422);
         const std::string beforeId = d->id;
+        const PixelSize previousMode{int(d->bounds.right - d->bounds.left), int(d->bounds.bottom - d->bounds.top)};
         auto before = list;
         list = available();
         d = findDisplay(list);
@@ -618,7 +636,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         modeLock.unlock();
         if (initiatorToSwitch &&
             !initiatorToSwitch->switchDisplay(switchedDisplay, std::nullopt, std::nullopt,
-                                              std::nullopt, expectedDisplayId)) {
+                                              std::nullopt, expectedDisplayId, std::nullopt, previousMode)) {
             responseDoc.root().set("reconnectRequired", true);
         }
         for (const auto& s : toNotify) s->displayChanged();
