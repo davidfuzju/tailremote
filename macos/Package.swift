@@ -62,7 +62,7 @@ let tsembedArchive = URL(fileURLWithPath: #filePath)
     .path
 let embedTailnet = FileManager.default.fileExists(atPath: tsembedArchive)
 var packageTargets: [Target] = []
-var hostDeps: [Target.Dependency] = ["CTailRTC", "VirtualDisplay"]
+var hostDeps: [Target.Dependency] = ["CTailRTC", "CTailVision", "VirtualDisplay"]
 var hostSwiftSettings: [SwiftSetting] = []
 if embedTailnet {
     packageTargets.append(.target(
@@ -96,6 +96,7 @@ packageTargets.append(contentsOf: [
             .linkedFramework("CoreFoundation")
         ]
     ),
+    .target(name: "CTailVision", cSettings: [.unsafeFlags(["-std=c11", "-ffp-contract=off"])]),
     .target(name: "VirtualDisplay", linkerSettings: [.linkedFramework("CoreGraphics"), .linkedFramework("Foundation")]),
     .executableTarget(name: "TailRemote", dependencies: hostDeps, swiftSettings: hostSwiftSettings),
     .testTarget(name: "HostHTTPServerTests", dependencies: ["TailRemote"])
